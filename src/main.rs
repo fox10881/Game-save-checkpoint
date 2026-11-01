@@ -194,7 +194,7 @@ impl GameRow {
                     // Green requires the backup to be both RECENT and
                     // CURRENT — a backup that predates changed local
                     // files is yellow regardless of its age.
-                    if self.needs_backup(when) {
+                    if self.needs_backup() {
                         Status::OldBackup
                     } else if chrono::Utc::now() - when <= chrono::Duration::days(RECENT_BACKUP_DAYS)
                     {
@@ -207,26 +207,25 @@ impl GameRow {
         }
     }
 
-    /// Strict staleness check: a backup exists, but do the local files
-    /// still match it? Yellow when EITHER
-    /// - any file's mtime is strictly newer than the backup timestamp
-    ///   (the timestamp rule — something was written after the backup), or
-    /// - any file's content differs from the newest snapshot's record
-    ///   (`ScanChange::New`/`Different` — hash mismatch or untracked).
-    /// The `synced` flag short-circuits both: hash-verified identical
-    /// content is never stale, however misleading preserved mtimes look.
-    fn needs_backup(&self, backup_when: chrono::DateTime<chrono::Utc>) -> bool {
+    /// Strict staleness check: a backup exists, but does the local
+    /// content still match it? Yellow only when the hash comparison
+    /// says a file diverged (`ScanChange::New`/`Different`). File
+    /// mtimes are deliberately ignored here: cloud syncs and game
+    /// launches routinely touch save files without changing bytes, and
+    /// the engine itself skips such games as "no changes" — matching
+    /// that judgment keeps a touched-but-identical game green instead
+    /// of crying wolf. `synced` short-circuits: hash-verified identical
+    /// content is never stale.
+    fn needs_backup(&self) -> bool {
         let Some(scan) = &self.scan else {
             return false;
         };
         if scan.found_files.is_empty() || self.synced {
             return false;
         }
-        scan.found_files.values().any(|f| {
-            !matches!(f.change, ScanChange::Same)
-                || f.mtime
-                    .is_some_and(|t| chrono::DateTime::<chrono::Utc>::from(t) > backup_when)
-        })
+        scan.found_files
+            .values()
+            .any(|f| !matches!(f.change, ScanChange::Same))
     }
 
     /// The "config only / missing save data" heuristic:
@@ -3776,13 +3775,14 @@ mod tests {
         assert_eq!(color, C_GREEN);
     }
 
-    /// Strict staleness: a green "recent backup" must also be CURRENT.
-    /// Any local file newer than the newest snapshot — or any file
-    /// whose hash the snapshot doesn't record — downgrades the row to
-    /// yellow so a (differential) backup gets prompted. `synced` stays
-    /// green because hash-verified identical content is never stale.
+    /// Content-only staleness: yellow requires a real hash divergence
+    /// (`New`/`Different`). A newer mtime alone — files touched by a
+    /// cloud sync or a game launch with identical bytes — stays green,
+    /// matching the engine's own "no changes since last backup" skip.
+    /// `synced` stays green because hash-verified identical content is
+    /// never stale.
     #[test]
-    fn needs_backup_when_local_files_newer_than_backup() {
+    fn needs_backup_only_on_content_change_not_mtime() {
         use std::time::{Duration, SystemTime};
         let backup_when = chrono::Utc::now() - chrono::Duration::hours(2);
         let old_t = SystemTime::now() - Duration::from_secs(86400);
@@ -3799,12 +3799,12 @@ mod tests {
         set_file(&mut g, ScanChange::Same, Some(old_t));
         assert!(matches!(g.status(false), Status::RecentBackup));
 
-        // One file written AFTER the backup -> yellow even though the
-        // backup itself is recent.
+        // Files merely TOUCHED after the backup (Same hash, newer
+        // mtime) stay green — the engine would skip them anyway.
         set_file(&mut g, ScanChange::Same, Some(new_t));
-        assert!(matches!(g.status(false), Status::OldBackup));
+        assert!(matches!(g.status(false), Status::RecentBackup));
 
-        // Hash-verified synced content overrides the misleading mtime.
+        // Hash-verified synced content also stays green.
         g.synced = true;
         assert!(matches!(g.status(false), Status::RecentBackup));
         g.synced = false;
