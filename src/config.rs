@@ -283,7 +283,13 @@ impl Config {
         if !path.exists() {
             let shared = Self::shared_ludusavi_path();
             if shared.exists() && shared != path {
-                let _ = std::fs::copy(&shared, &path);
+                match std::fs::copy(&shared, &path) {
+                    Ok(_) => log::info!(
+                        "seeded portable config.yaml from {}",
+                        shared.display()
+                    ),
+                    Err(e) => log::warn!("config seed from {} failed: {e}", shared.display()),
+                }
             }
         }
         let mut config = std::fs::read_to_string(&path)

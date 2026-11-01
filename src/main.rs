@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 mod backup;
 mod cache;
 mod cloud;
@@ -497,12 +499,14 @@ impl CheckpointApp {
                 let _ = tx.send(msg);
                 ctx.request_repaint();
             };
+            log::info!("scan worker started");
             // If the scan ever panics, still report ScanFinished so the
             // UI releases the busy state instead of wedging forever.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_scan(cache_dir, backup_dir, restore_dir, custom_games, &send);
             }));
             if result.is_err() {
+                log::error!("scan worker panicked");
                 send(Msg::ScanFinished {
                     games: 0,
                     error: Some("scan worker panicked".to_string()),
@@ -541,9 +545,15 @@ impl CheckpointApp {
                 let _ = tx.send(msg);
                 ctx.request_repaint();
             };
+            log::info!(
+                "backup worker started: {} games, retention {}",
+                targets.len(),
+                retention_total
+            );
 
             let layout = BackupLayout::new(backup_dir);
             if let Err(e) = std::fs::create_dir_all(&layout.base) {
+                log::error!("backup dir not creatable: {e}");
                 send(Msg::Status(trf("backup.no_dir", &[("err", &e)])));
                 send(Msg::BackupFinished);
                 return;
@@ -630,8 +640,10 @@ impl CheckpointApp {
             // so even an engine-level panic still sends RestoreFinished
             // and releases the UI's blocking spinner.
             let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                log::info!("restore worker started: {} games", targets.len());
                 let layout = BackupLayout::new(restore_dir);
                 if !layout.base.is_dir() {
+                    log::error!("restore source missing: {}", layout.base.display());
                     send(Msg::Status(trf(
                         "restore.no_source",
                         &[("path", &layout.base.display())],
@@ -648,18 +660,22 @@ impl CheckpointApp {
                     }));
                     send(Msg::RestoreDone(match result {
                         Ok(report) => report,
-                        Err(_) => backup::RestoreReport {
-                            game_name: name.clone(),
-                            backup_name: None,
-                            files_restored: 0,
-                            bytes_restored: 0,
-                            skipped_reason: None,
-                            errors: vec!["restore engine panicked".to_string()],
-                        },
+                        Err(_) => {
+                            log::error!("restore engine panicked on {name}");
+                            backup::RestoreReport {
+                                game_name: name.clone(),
+                                backup_name: None,
+                                files_restored: 0,
+                                bytes_restored: 0,
+                                skipped_reason: None,
+                                errors: vec!["restore engine panicked".to_string()],
+                            }
+                        }
                     }));
                 }
             }));
             if work.is_err() {
+                log::error!("restore worker panicked");
                 send(Msg::Status(tr("scan.worker_died")));
             }
             send(Msg::RestoreFinished);
@@ -694,6 +710,7 @@ impl CheckpointApp {
         let cloud_path = self.config.cloud.path.clone();
 
         std::thread::spawn(move || {
+            log::info!("cloud sync started: {}", cloud_path);
             let _ = tx.send(Msg::Status(tr("cloud.syncing")));
             ctx.request_repaint();
             let result = rclone.sync_upload(&backup_dir, &cloud_path);
@@ -782,6 +799,7 @@ impl CheckpointApp {
                 // disable the Scan/Backup/Restore buttons.
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if self.busy() {
+                        log::error!("worker channel disconnected while busy");
                         self.scanning = false;
                         self.backing_up = false;
                         self.restoring = false;
@@ -834,8 +852,12 @@ impl CheckpointApp {
                 Msg::ScanFinished { games, error } => {
                     self.scanning = false;
                     done = true;
-                    if std::env::var_os("GSC_DEBUG").is_some() {
-                        eprintln!("[ui] scan finished: {} scanned, {} rows", games, self.games.len());
+                    match &error {
+                        Some(e) => log::error!("scan finished with error: {e}"),
+                        None => log::info!(
+                            "scan finished: {games} scanned, {} rows",
+                            self.games.len()
+                        ),
                     }
                     self.status_line = match error {
                         Some(e) => trf("scan.failed", &[("err", &e)]),
@@ -846,6 +868,25 @@ impl CheckpointApp {
                     };
                 }
                 Msg::BackupDone(report) => {
+                    match (&report.backup_name, &report.skipped_reason) {
+                        (Some(name), _) => log::info!(
+                            "backup: {} -> {} ({} files, {} pruned)",
+                            report.game_name,
+                            name,
+                            report.files_copied,
+                            report.pruned
+                        ),
+                        (None, Some(reason)) => log::info!(
+                            "backup skipped: {} ({})",
+                            report.game_name,
+                            reason
+                        ),
+                        (None, None) => log::error!(
+                            "backup failed: {} {:?}",
+                            report.game_name,
+                            report.errors
+                        ),
+                    }
                     if let Some(row) = self.games.iter_mut().find(|g| g.name == report.game_name) {
                         if report.backup_name.is_some() {
                             row.latest_backup = Some(chrono::Utc::now());
@@ -893,6 +934,10 @@ impl CheckpointApp {
                 }
                 Msg::BackupFinished => {
                     self.backing_up = false;
+                    log::info!(
+                        "backup pass finished: {} reports",
+                        self.backup_results.len()
+                    );
                     self.show_backup_summary = !self.backup_results.is_empty();
                     post_backup_rescan = self
                         .backup_results
@@ -903,6 +948,31 @@ impl CheckpointApp {
                     done = true;
                 }
                 Msg::RestoreDone(report) => {
+                    match (&report.backup_name, &report.skipped_reason) {
+                        (Some(name), _) if report.errors.is_empty() => log::info!(
+                            "restore: {} <- {} ({} files)",
+                            report.game_name,
+                            name,
+                            report.files_restored
+                        ),
+                        (Some(name), _) => log::warn!(
+                            "restore: {} <- {} ({} files, {} errors)",
+                            report.game_name,
+                            name,
+                            report.files_restored,
+                            report.errors.len()
+                        ),
+                        (None, Some(reason)) => log::info!(
+                            "restore skipped: {} ({})",
+                            report.game_name,
+                            reason
+                        ),
+                        (None, None) => log::error!(
+                            "restore failed: {} {:?}",
+                            report.game_name,
+                            report.errors
+                        ),
+                    }
                     self.status_line = match (&report.backup_name, &report.skipped_reason) {
                         (Some(name), _) if report.errors.is_empty() => trf(
                             "restore.done",
@@ -941,6 +1011,10 @@ impl CheckpointApp {
                 }
                 Msg::RestoreFinished => {
                     self.restoring = false;
+                    log::info!(
+                        "restore pass finished: {} reports",
+                        self.restore_results.len()
+                    );
                     self.show_restore_report = !self.restore_results.is_empty();
                     done = true;
                 }
@@ -957,17 +1031,32 @@ impl CheckpointApp {
                         self.manifest_updated = Some(u);
                     }
                     self.status_line = match (&error, modified) {
-                        (Some(e), _) => trf("manifest.failed", &[("err", e)]),
-                        (None, true) => tr("manifest.updated"),
-                        (None, false) => tr("manifest.current"),
+                        (Some(e), _) => {
+                            log::error!("manifest update failed: {e}");
+                            trf("manifest.failed", &[("err", e)])
+                        }
+                        (None, true) => {
+                            log::info!("manifest updated");
+                            tr("manifest.updated")
+                        }
+                        (None, false) => {
+                            log::info!("manifest already current");
+                            tr("manifest.current")
+                        }
                     };
                 }
                 Msg::CloudSyncDone(result) => {
                     self.cloud_syncing = false;
                     done = true;
                     self.status_line = match result {
-                        Ok(()) => tr("cloud.sync_done"),
-                        Err(e) => trf("cloud.sync_failed", &[("err", &e)]),
+                        Ok(()) => {
+                            log::info!("cloud sync finished");
+                            tr("cloud.sync_done")
+                        }
+                        Err(e) => {
+                            log::error!("cloud sync failed: {e}");
+                            trf("cloud.sync_failed", &[("err", &e)])
+                        }
                     };
                 }
             }
@@ -1859,10 +1948,12 @@ impl CheckpointApp {
                 let _ = tx.send(msg);
                 ctx.request_repaint();
             };
+            log::info!("rescan worker started: {} games", names.len());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_rescan(names, cache_dir, backup_dir, restore_dir, custom_games, &send);
             }));
             if result.is_err() {
+                log::error!("rescan worker panicked");
                 send(Msg::ScanFinished {
                     games: 0,
                     error: Some("scan worker panicked".to_string()),
@@ -3223,7 +3314,7 @@ fn debug_scan() {
     let restore_dir = PathBuf::from(&config.restore.path);
     let custom_games = config.custom_games.clone();
     run_scan(base.join("cache"), backup_dir, restore_dir, custom_games, |msg| match msg {
-        Msg::Status(s) => println!("[status] {s}"),
+        Msg::Status(s) => log::info!("[status] {s}"),
         Msg::GameScanned {
             name,
             path_hint,
@@ -3235,7 +3326,7 @@ fn debug_scan() {
             backup_files,
             synced,
         } => {
-            println!(
+            log::info!(
                 "[row] {} | installed={} | files={} | size={} | backup={:?} | restorable={:?} | backup_files={} | synced={}",
                 name,
                 installed,
@@ -3247,21 +3338,21 @@ fn debug_scan() {
                 synced
             );
             if !path_hint.is_empty() {
-                println!("      hint: {path_hint}");
+                log::info!("      hint: {path_hint}");
             }
             if let Some(id) = steam_id {
-                println!("      steam: {id}");
+                log::info!("      steam: {id}");
             }
         }
-        Msg::ScanFinished { games, error } => println!("[done] scanned={games} error={error:?}"),
-        Msg::BackupDone(r) => println!("[backup] {} -> {:?}", r.game_name, r.backup_name),
-        Msg::BackupFinished => println!("[backup] finished"),
-        Msg::RestoreDone(r) => println!("[restore] {} -> {:?} ({} files)", r.game_name, r.backup_name, r.files_restored),
-        Msg::RestoreFinished => println!("[restore] finished"),
+        Msg::ScanFinished { games, error } => log::info!("[done] scanned={games} error={error:?}"),
+        Msg::BackupDone(r) => log::info!("[backup] {} -> {:?}", r.game_name, r.backup_name),
+        Msg::BackupFinished => log::info!("[backup] finished"),
+        Msg::RestoreDone(r) => log::info!("[restore] {} -> {:?} ({} files)", r.game_name, r.backup_name, r.files_restored),
+        Msg::RestoreFinished => log::info!("[restore] finished"),
         Msg::ManifestUpdateDone { error, modified, .. } => {
-            println!("[manifest] modified={modified} error={error:?}")
+            log::info!("[manifest] modified={modified} error={error:?}")
         }
-        Msg::CloudSyncDone(r) => println!("[cloud] {r:?}"),
+        Msg::CloudSyncDone(r) => log::info!("[cloud] {r:?}"),
     });
 }
 
@@ -3925,7 +4016,117 @@ fn app_icon() -> Option<egui::IconData> {
     })
 }
 
+/// File logger → `debug.log` beside the executable, strictly capped at
+/// 1 MB: when the file is full it is wiped and starts over (the oldest
+/// lines are the least useful in a debug log), so its on-disk footprint
+/// can never exceed the limit.
+const DEBUG_LOG_MAX: u64 = 1_000_000;
+
+struct CappedFileLogger {
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+/// Noisy dependency modules kept out of the log at info level — warn
+/// and error still pass from everywhere.
+const NOISY_TARGETS: &[&str] = &[
+    "eframe", "egui", "egui_glow", "egui-winit", "wgpu", "wgpu_core",
+    "wgpu_hal", "naga", "winit", "glow", "calloop", "polling", "arboard",
+    "smithay", "sctk", "mio", "notify",
+];
+
+impl log::Log for CappedFileLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        if metadata.level() <= log::Level::Warn {
+            return true;
+        }
+        if metadata.level() > log::Level::Info {
+            return false;
+        }
+        !NOISY_TARGETS
+            .iter()
+            .any(|p| metadata.target().starts_with(p))
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let Ok(mut file) = self.file.lock() else { return };
+        use std::io::{Seek, SeekFrom, Write};
+        // The file is opened read+write (not append — an append handle
+        // can't truncate on Windows), so the handle position is ours:
+        // at cap, wipe and rewind, then the next write starts fresh.
+        if file.stream_position().unwrap_or(0) >= DEBUG_LOG_MAX {
+            if file.set_len(0).is_err() || file.seek(SeekFrom::Start(0)).is_err() {
+                return;
+            }
+        }
+        let _ = writeln!(
+            file,
+            "{} {:<5} {}: {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        let _ = file.flush();
+    }
+
+    fn flush(&self) {
+        use std::io::Write;
+        if let Ok(mut file) = self.file.lock() {
+            let _ = file.flush();
+        }
+    }
+}
+
+fn init_debug_log() {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = dir.join("debug.log");
+    // Read+write, NOT append: Windows gives an append-only handle only
+    // FILE_APPEND_DATA access, which denies `set_len` when the cap
+    // hits. With write access we position at EOF ourselves below.
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+    else {
+        return;
+    };
+    use std::io::{Seek, SeekFrom};
+    // A file already at the cap from previous sessions starts fresh;
+    // otherwise continue appending where it left off.
+    if file.metadata().map(|m| m.len()).unwrap_or(0) >= DEBUG_LOG_MAX {
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+    } else {
+        let _ = file.seek(SeekFrom::End(0));
+    }
+    if log::set_boxed_logger(Box::new(CappedFileLogger {
+        file: std::sync::Mutex::new(file),
+    }))
+    .is_ok()
+    {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+}
+
 fn main() -> eframe::Result {
+    init_debug_log();
+    log::info!("=== Game Save Checkpoint v{} starting ===", env!("CARGO_PKG_VERSION"));
+    // Panics land in debug.log too — with the console hidden, the file
+    // is the only crash trace. Chain the default hook so stderr output
+    // is preserved when a console IS attached (dev runs).
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("panic: {info}");
+        default_hook(info);
+    }));
+
     if std::env::args().any(|a| a == "--scan-debug") {
         debug_scan();
         return Ok(());

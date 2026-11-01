@@ -81,6 +81,10 @@ contents — not just "does a backup exist".
   harfbuzz-aware visual run ordering.
 - **Custom paths** — per-game `customGames` entries (override/extend),
   plus Delete Local Saves with a confirmation modal.
+- **Portable debug log** — runs silently with no console window; a
+  `debug.log` beside the exe (hard-capped at 1 MB, auto-wiped when full)
+  records app start, engine runs, backup/restore results, cloud sync and
+  errors — the place to look when something goes wrong.
 
 ## Building
 

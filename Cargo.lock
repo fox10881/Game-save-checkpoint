@@ -1411,6 +1411,7 @@ dependencies = [
  "glob",
  "ico",
  "image",
+ "log",
  "pelite",
  "rfd",
  "serde",
