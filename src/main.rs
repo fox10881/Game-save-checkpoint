@@ -3303,7 +3303,16 @@ fn scan_and_emit(
         .contains_key(name)
         .then(|| layout.load_mapping(name))
         .flatten()
-        .and_then(|m| m.newest_effective_files());
+        .and_then(|m| m.newest_effective_files())
+        .map(|files| {
+            // Canonicalize mapping keys through the same restore
+            // redirect record_file applies to scanned paths, so both
+            // sides compare in known-folder space.
+            files
+                .into_iter()
+                .map(|(k, v)| (crate::paths::redirect_restore_target(&k), v))
+                .collect::<BTreeMap<_, _>>()
+        });
 
     let scan =
         scanner::scan_game_for_backup(name, game, all_roots, steam_games, previous_files.as_ref());

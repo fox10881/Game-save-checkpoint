@@ -570,7 +570,17 @@ impl BackupLayout {
                 .join(source_folder)
                 .join(drive_folder)
                 .join(&plain);
-            let target = Path::new(&normalize(original_path)).to_path_buf();
+            // Rewrite stale known-folder prefixes to their CURRENT
+            // location — a file recorded under `~/Documents` must land
+            // in `OneDrive/Documents` when that's where Documents now
+            // points, or the game never sees it.
+            let redirected = crate::paths::redirect_restore_target(original_path);
+            let target = Path::new(&redirected).to_path_buf();
+            if normalize(&redirected) != normalize(original_path) {
+                log::info!(
+                    "restore redirect: {original_path} -> {redirected}"
+                );
+            }
 
             if !source.is_file() {
                 report.errors.push(format!("{original_path}: missing from backup"));
@@ -584,10 +594,14 @@ impl BackupLayout {
             }
             match std::fs::copy(&source, &target) {
                 Ok(bytes) => {
+                    log::info!("restore write: {}", target.display());
                     report.files_restored += 1;
                     report.bytes_restored += bytes;
                 }
-                Err(e) => report.errors.push(format!("{original_path}: {e}")),
+                Err(e) => {
+                    log::error!("restore write failed: {} -> {}: {e}", original_path, target.display());
+                    report.errors.push(format!("{original_path}: {e}"));
+                }
             }
         }
         report
@@ -608,10 +622,23 @@ impl BackupLayout {
         if found.is_empty() {
             return false;
         }
+        // Compare in canonical space: a file restored to
+        // `OneDrive/Documents` must still match a mapping key recorded
+        // under the stale `~/Documents` location, and vice versa.
+        // BTreeMap ordering puts the legacy alias before the canonical
+        // path, so on collision the canonical-location file wins.
+        let found_canonical: BTreeMap<String, &ScannedFile> = found
+            .iter()
+            .map(|(k, v)| (crate::paths::redirect_restore_target(k), v))
+            .collect();
         let matches = |effective: &BTreeMap<String, (IndividualMappingFile, String)>| {
-            effective.len() == found.len()
-                && effective.iter().all(|(path, (info, _))| {
-                    found
+            let effective_canonical: BTreeMap<String, &IndividualMappingFile> = effective
+                .iter()
+                .map(|(k, (v, _))| (crate::paths::redirect_restore_target(k), v))
+                .collect();
+            effective_canonical.len() == found_canonical.len()
+                && effective_canonical.iter().all(|(path, info)| {
+                    found_canonical
                         .get(path)
                         .is_some_and(|f| f.hash == info.hash && f.size == info.size)
                 })

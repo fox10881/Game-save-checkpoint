@@ -372,7 +372,15 @@ fn record_file(
     let size = metadata.len();
     let mtime = metadata.modified().ok();
     let hash = sha1_file(path).unwrap_or_default();
-    let change = ScanChange::evaluate_backup(&hash, previous_files.and_then(|prev| prev.get(&scan_key)));
+    // Lookup in canonical space: the previous map's keys are already
+    // redirect-normalized, so canonicalize the found path too — a file
+    // found at `OneDrive/Documents` must hit a mapping key recorded
+    // under the stale `~/Documents` location. Raw fallback covers
+    // non-canonicalized maps (tests).
+    let canonical_key = crate::paths::redirect_restore_target(&scan_key);
+    let previous =
+        previous_files.and_then(|prev| prev.get(&scan_key).or_else(|| prev.get(&canonical_key)));
+    let change = ScanChange::evaluate_backup(&hash, previous);
     found.insert(scan_key, ScannedFile { size, hash, change, mtime });
 }
 

@@ -161,3 +161,131 @@ pub fn resolve_portable(path: &str) -> std::path::PathBuf {
         exe_dir().join(p)
     }
 }
+
+/// Legacy user-profile aliases for Windows known folders, built once
+/// at first use. Restore uses them to rewrite a recorded save path to
+/// the folder's CURRENT location — the classic OneDrive "folder
+/// backup" hijack, where `Documents` really means
+/// `OneDrive\Documents` to any app going through the known-folder
+/// API. Sorted longest-prefix-first so `AppData/Local/Low` wins over
+/// `AppData/Local`.
+static RESTORE_REDIRECTS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+    let Some(home) = CommonPath::Home.get() else {
+        return vec![];
+    };
+    let home = normalize(&home);
+    let to_s =
+        |p: Option<std::path::PathBuf>| p.map(|p| normalize(&p.to_string_lossy()));
+    let mut rules: Vec<(String, String)> = vec![];
+    let mut add = |aliases: &[&str], target: Option<String>| {
+        let Some(t) = target else { return };
+        for a in aliases {
+            rules.push((format!("{home}/{a}"), t.clone()));
+        }
+    };
+    add(
+        &["Documents", "My Documents"],
+        CommonPath::Document.get().map(|s| s.to_string()),
+    );
+    add(
+        &["Saved Games"],
+        CommonPath::SavedGames.get().map(|s| s.to_string()),
+    );
+    add(
+        &[
+            "AppData/Local/Low",
+            "AppData/LocalLow",
+            "Local Settings/Application Data/Low",
+        ],
+        CommonPath::DataLocalLow.get().map(|s| s.to_string()),
+    );
+    add(
+        &["AppData/Local", "Local Settings/Application Data"],
+        CommonPath::DataLocal.get().map(|s| s.to_string()),
+    );
+    add(
+        &["AppData/Roaming", "Application Data"],
+        CommonPath::Data.get().map(|s| s.to_string()),
+    );
+    add(&["Desktop"], to_s(dirs::desktop_dir()));
+    add(&["Music", "My Music"], to_s(dirs::audio_dir()));
+    add(&["Pictures", "My Pictures"], to_s(dirs::picture_dir()));
+    add(&["Videos", "My Videos"], to_s(dirs::video_dir()));
+    rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    rules
+});
+
+/// Rewrite a recorded save path to its CURRENT known-folder location:
+/// `C:/Users/x/Documents/foo` -> `C:/Users/x/OneDrive/Documents/foo`
+/// when Documents is OneDrive-redirected. No-op when the folder never
+/// moved (the alias already resolves to itself) or the path isn't
+/// under the user's home. Matching is case-insensitive; the tail is
+/// preserved verbatim. Applying this to BOTH sides of any path
+/// comparison puts them in the same canonical space, so a file
+/// restored to OneDrive still hash-matches a `~/Documents` mapping
+/// key.
+pub fn redirect_restore_target(path: &str) -> String {
+    let norm = normalize(path);
+    let lower = norm.to_lowercase();
+    for (prefix, target) in RESTORE_REDIRECTS.iter() {
+        let p = prefix.to_lowercase();
+        if lower == p {
+            return target.clone();
+        }
+        let p_slash = format!("{p}/");
+        if lower.starts_with(&p_slash) {
+            let tail = &norm[p_slash.len()..];
+            let rewritten = format!("{target}/{tail}");
+            return if rewritten == norm { norm } else { rewritten };
+        }
+    }
+    norm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_maps_home_documents_to_current_known_folder() {
+        let home = normalize(&CommonPath::Home.get().unwrap());
+        let doc = normalize(&CommonPath::Document.get().unwrap());
+        let out = redirect_restore_target(&format!("{home}/Documents/Game/save.sav"));
+        assert_eq!(out, format!("{doc}/Game/save.sav"));
+    }
+
+    #[test]
+    fn redirect_handles_legacy_my_documents_alias() {
+        let home = normalize(&CommonPath::Home.get().unwrap());
+        let doc = normalize(&CommonPath::Document.get().unwrap());
+        let out = redirect_restore_target(&format!("{home}/My Documents/save.sav"));
+        assert_eq!(out, format!("{doc}/save.sav"));
+    }
+
+    #[test]
+    fn redirect_leaves_unredirected_appdata_alone() {
+        // AppData/Roaming resolves to itself on every normal machine —
+        // the rewrite must be a no-op when the folder never moved.
+        let home = normalize(&CommonPath::Home.get().unwrap());
+        let roaming = normalize(&CommonPath::Data.get().unwrap());
+        let input = format!("{home}/AppData/Roaming/Game/save.sav");
+        assert_eq!(
+            redirect_restore_target(&input),
+            format!("{roaming}/Game/save.sav")
+        );
+    }
+
+    #[test]
+    fn redirect_leaves_paths_outside_home_alone() {
+        let input = "D:/SteamLibrary/saves/game/save.sav";
+        assert_eq!(redirect_restore_target(input), input);
+    }
+
+    #[test]
+    fn redirect_is_case_insensitive_on_prefix() {
+        let home = normalize(&CommonPath::Home.get().unwrap());
+        let doc = normalize(&CommonPath::Document.get().unwrap());
+        let out = redirect_restore_target(&format!("{home}/documents/Game/save.sav"));
+        assert_eq!(out, format!("{doc}/Game/save.sav"));
+    }
+}
