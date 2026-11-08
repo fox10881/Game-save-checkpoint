@@ -31,7 +31,7 @@ en:
   # --- game list ---
   list.title: "Games ({count})"
   list.scanning: "Scanning for installed games and saves..."
-  list.no_backups: "No backups found in the restore source directory."
+  list.no_backups: "No backups found in {path}."
   list.empty: "No games yet. Click \"Scan\" to detect installed games and their save files."
   select.all: "Select All"
   select.red: "Red"
@@ -228,7 +228,7 @@ ar:
   # --- game list ---
   list.title: "الألعاب ({count})"
   list.scanning: "جارٍ البحث عن الألعاب المثبتة وملفات الحفظ..."
-  list.no_backups: "لم يتم العثور على نسخ احتياطية في مجلد مصدر الاستعادة."
+  list.no_backups: "لم يتم العثور على نسخ احتياطية في {path}."
   list.empty: "لا توجد ألعاب بعد. انقر على \"فحص\" لاكتشاف الألعاب المثبتة وملفاتها."
   select.all: "تحديد الكل"
   select.red: "أحمر"

@@ -137,3 +137,27 @@ pub fn human_bytes(bytes: u64) -> String {
         format!("{:.1} {}", value, UNITS[unit])
     }
 }
+
+/// The directory the executable lives in — the anchor for every
+/// portable-relative path (`config.yaml`, `debug.log`, and a `backups/`
+/// entry in the config). Falls back to the process CWD if the exe
+/// path can't be resolved.
+pub fn exe_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Resolve `path` portably: absolute paths pass through untouched;
+/// relative paths anchor to the exe dir, NOT the process CWD — so a
+/// `backups/` entry in `config.yaml` means "next to the .exe" even
+/// when the app is launched from another directory or a shortcut.
+pub fn resolve_portable(path: &str) -> std::path::PathBuf {
+    let p = std::path::PathBuf::from(path);
+    if p.is_absolute() {
+        p
+    } else {
+        exe_dir().join(p)
+    }
+}

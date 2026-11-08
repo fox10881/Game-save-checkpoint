@@ -23,7 +23,7 @@ use crate::backup::{BackupLayout, BackupReport};
 use crate::config::Config;
 use crate::i18n::{is_rtl, tr, trf};
 use crate::manifest::{Game, Manifest};
-use crate::paths::{human_bytes, normalize};
+use crate::paths::{human_bytes, normalize, resolve_portable};
 use crate::scanner::{ScanChange, ScanInfo};
 
 // ---------- palette ----------
@@ -405,7 +405,7 @@ impl CheckpointApp {
         i18n::init(&config.language);
         // Arabic-capable fallback font for RTL glyphs.
         install_fallback_fonts(&cc.egui_ctx);
-        let backup_dir = PathBuf::from(&config.backup.path);
+        let backup_dir = resolve_portable(&config.backup.path);
         let (manifest_checked, manifest_updated) = cache::Cache::load().manifest_info();
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         // Background image-fetch worker (CDN download / exe parsing).
@@ -490,7 +490,7 @@ impl CheckpointApp {
         let ctx = ctx.clone();
         let cache_dir = self.cache_dir.clone();
         let backup_dir = self.backup_dir.clone();
-        let restore_dir = PathBuf::from(&self.config.restore.path);
+        let restore_dir = effective_restore_dir(&self.config);
         let custom_games = self.config.custom_games.clone();
 
         std::thread::spawn(move || {
@@ -498,7 +498,11 @@ impl CheckpointApp {
                 let _ = tx.send(msg);
                 ctx.request_repaint();
             };
-            log::info!("scan worker started");
+            log::info!(
+                "scan worker started: backup={} restore={}",
+                backup_dir.display(),
+                restore_dir.display()
+            );
             // If the scan ever panics, still report ScanFinished so the
             // UI releases the busy state instead of wedging forever.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -600,7 +604,12 @@ impl CheckpointApp {
         // Version pickers default to each game's newest snapshot
         // (first row of its sorted history). Clear first so a stale
         // choice from a previous modal session can't survive.
-        let restore_layout = BackupLayout::new(PathBuf::from(&self.config.restore.path));
+        let restore_layout = BackupLayout::new(effective_restore_dir(&self.config));
+        log::info!(
+            "restore source: {} ({} restorable games)",
+            restore_layout.base.display(),
+            restore_layout.restorable_games().len()
+        );
         self.restore_choice.clear();
         for name in &targets {
             if let Some(newest) = restore_layout.backup_history(name).first() {
@@ -627,7 +636,7 @@ impl CheckpointApp {
         self.restore_rescan = targets.iter().map(|(n, _)| n.clone()).collect();
 
         let ctx = ctx.clone();
-        let restore_dir = PathBuf::from(&self.config.restore.path);
+        let restore_dir = effective_restore_dir(&self.config);
 
         std::thread::spawn(move || {
             let send = |msg: Msg| {
@@ -639,7 +648,11 @@ impl CheckpointApp {
             // so even an engine-level panic still sends RestoreFinished
             // and releases the UI's blocking spinner.
             let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                log::info!("restore worker started: {} games", targets.len());
+                log::info!(
+                    "restore worker started: {} games from {}",
+                    targets.len(),
+                    restore_dir.display()
+                );
                 let layout = BackupLayout::new(restore_dir);
                 if !layout.base.is_dir() {
                     log::error!("restore source missing: {}", layout.base.display());
@@ -891,8 +904,8 @@ impl CheckpointApp {
                             row.latest_backup = Some(chrono::Utc::now());
                             // When backup dir == restore source, a fresh backup
                             // makes the game restorable too.
-                            if normalize(&self.config.restore.path)
-                                == normalize(&self.config.backup.path)
+                            if normalize(&effective_restore_dir(&self.config).to_string_lossy())
+                                == normalize(&self.backup_dir.to_string_lossy())
                             {
                                 row.restorable_at = row.latest_backup;
                             }
@@ -1146,7 +1159,7 @@ impl CheckpointApp {
         self.config.fix();
         match self.config.save() {
             Ok(()) => {
-                self.backup_dir = PathBuf::from(&self.config.backup.path);
+                self.backup_dir = resolve_portable(&self.config.backup.path);
                 if language_changed {
                     i18n::set_language(&self.config.language);
                 }
@@ -1570,7 +1583,7 @@ impl CheckpointApp {
         let mut cancel = false;
         // Snapshot histories from the restore source once per frame —
         // each row needs the version count and the radio list.
-        let restore_layout = BackupLayout::new(PathBuf::from(&self.config.restore.path));
+        let restore_layout = BackupLayout::new(effective_restore_dir(&self.config));
         let histories: HashMap<String, Vec<backup::HistoryRow>> = self
             .pending_restore
             .iter()
@@ -1939,7 +1952,7 @@ impl CheckpointApp {
         let ctx = ctx.clone();
         let cache_dir = self.cache_dir.clone();
         let backup_dir = self.backup_dir.clone();
-        let restore_dir = PathBuf::from(&self.config.restore.path);
+        let restore_dir = effective_restore_dir(&self.config);
         let custom_games = self.config.custom_games.clone();
 
         std::thread::spawn(move || {
@@ -1947,7 +1960,11 @@ impl CheckpointApp {
                 let _ = tx.send(msg);
                 ctx.request_repaint();
             };
-            log::info!("rescan worker started: {} games", names.len());
+            log::info!(
+                "rescan worker started: {} games (restore={})",
+                names.len(),
+                restore_dir.display()
+            );
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_rescan(names, cache_dir, backup_dir, restore_dir, custom_games, &send);
             }));
@@ -2501,7 +2518,13 @@ impl CheckpointApp {
                         RichText::new(if self.scanning {
                             tr("list.scanning")
                         } else if restore_mode {
-                            tr("list.no_backups")
+                            trf(
+                                "list.no_backups",
+                                &[(
+                                    "path",
+                                    &effective_restore_dir(&self.config).display(),
+                                )],
+                            )
                         } else {
                             tr("list.empty")
                         })
@@ -2677,12 +2700,12 @@ impl CheckpointApp {
                 let primary_layout =
                     BackupLayout::new(match self.mode {
                         Mode::Backup => self.backup_dir.clone(),
-                        Mode::Restore => PathBuf::from(&self.config.restore.path),
+                        Mode::Restore => effective_restore_dir(&self.config),
                     });
                 let mut history = primary_layout.backup_history(&row.name);
                 if history.is_empty() {
                     history = BackupLayout::new(match self.mode {
-                        Mode::Backup => PathBuf::from(&self.config.restore.path),
+                        Mode::Backup => effective_restore_dir(&self.config),
                         Mode::Restore => self.backup_dir.clone(),
                     })
                     .backup_history(&row.name);
@@ -2889,6 +2912,34 @@ impl CheckpointApp {
     }
 }
 
+/// The directory Restore Mode actually reads: `restore.path` when it
+/// names a real directory, else the backup dir. An empty value folds
+/// to backup (Ludusavi semantics — `Config::fix` already mirrors it
+/// into the stored value), and a *configured* path that no longer
+/// exists folds back too: restore only READS the source, so falling
+/// back can never destroy data, while a stale path — e.g. one seeded
+/// from another machine — would otherwise just look "empty" and hide
+/// every backup. Relative paths resolve against the exe dir.
+fn effective_restore_dir(config: &Config) -> PathBuf {
+    let backup = resolve_portable(&config.backup.path);
+    let configured = config.restore.path.trim();
+    if configured.is_empty() {
+        return backup;
+    }
+    let dir = resolve_portable(configured);
+    let same =
+        normalize(&dir.to_string_lossy()) == normalize(&backup.to_string_lossy());
+    if !same && !dir.is_dir() {
+        log::warn!(
+            "restore source {} does not exist; falling back to backup dir {}",
+            dir.display(),
+            backup.display()
+        );
+        return backup;
+    }
+    dir
+}
+
 /// The full scan pipeline: manifest -> roots -> installed games ->
 /// scan every manifest game for save files. Rows are emitted only for
 /// games that actually have save files, an existing backup, or a
@@ -2973,6 +3024,13 @@ fn run_scan(
     for (name, when) in restore_layout.restorable_games() {
         restore_games.insert(manifest.resolve_alias(&name), when);
     }
+    log::info!(
+        "scan layouts: backup={} ({} backups) restore={} ({} backups)",
+        layout.base.display(),
+        backup_games.len(),
+        restore_layout.base.display(),
+        restore_games.len()
+    );
     for (name, when) in &restore_games {
         if !backup_games.contains_key(name) {
             // A backup that only exists in the restore source still
@@ -3154,6 +3212,11 @@ fn run_rescan(
     for (name, when) in &restore_games {
         backup_games.entry(name.clone()).or_insert(*when);
     }
+    log::info!(
+        "rescan layouts: restore={} ({} backups)",
+        restore_layout.base.display(),
+        restore_games.len()
+    );
 
     let custom_index: BTreeMap<&str, &config::CustomGame> = custom_games
         .iter()
@@ -3309,8 +3372,8 @@ fn scan_and_emit(
 fn debug_scan() {
     let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let config = Config::load();
-    let backup_dir = PathBuf::from(&config.backup.path);
-    let restore_dir = PathBuf::from(&config.restore.path);
+    let backup_dir = resolve_portable(&config.backup.path);
+    let restore_dir = effective_restore_dir(&config);
     let custom_games = config.custom_games.clone();
     run_scan(base.join("cache"), backup_dir, restore_dir, custom_games, |msg| match msg {
         Msg::Status(s) => log::info!("[status] {s}"),
@@ -3823,6 +3886,39 @@ mod tests {
         // (config-only heuristic fires on installed+empty scan, so the
         // bypass via `verified` is what exposes the color here)
         assert!(matches!(g.status(true), Status::RecentBackup));
+    }
+
+    /// Restore-source resolution: empty folds to the backup dir, a
+    /// configured-but-missing dir falls back too (a stale path must
+    /// not hide real backups), and an existing dir is honored.
+    #[test]
+    fn effective_restore_dir_falls_back_when_missing() {
+        let base = std::env::temp_dir().join("gsc-tests").join("eff-restore");
+        let _ = std::fs::remove_dir_all(&base);
+        let backup = base.join("backups");
+        let other = base.join("other");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut config = Config::default();
+        config.backup.path = backup.to_string_lossy().into_owned();
+
+        // Empty -> backup.
+        config.restore.path = String::new();
+        assert_eq!(effective_restore_dir(&config), backup);
+
+        // Set but nonexistent -> backup.
+        config.restore.path = base.join("missing").to_string_lossy().into_owned();
+        assert_eq!(effective_restore_dir(&config), backup);
+
+        // Existing dir -> honored.
+        config.restore.path = other.to_string_lossy().into_owned();
+        assert_eq!(effective_restore_dir(&config), other);
+
+        // Same as backup -> backup.
+        config.restore.path = backup.to_string_lossy().into_owned();
+        assert_eq!(effective_restore_dir(&config), backup);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// End-to-end font verification: run the ACTUAL display string for
