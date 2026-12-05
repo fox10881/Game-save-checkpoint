@@ -43,14 +43,14 @@ struct Palette {
 }
 
 const DARK: Palette = Palette {
-    bg: Color32::from_rgb(20, 25, 33),
-    panel_bg: Color32::from_rgb(28, 34, 45),
-    card_bg: Color32::from_rgb(37, 45, 60),
-    hover_bg: Color32::from_rgb(48, 57, 75),
-    select_bg: Color32::from_rgb(57, 74, 105),
-    border: Color32::from_rgb(55, 64, 82),
-    accent: Color32::from_rgb(96, 154, 250),
-    text_weak: Color32::from_rgb(150, 160, 178),
+    bg: Color32::from_rgb(21, 16, 31),
+    panel_bg: Color32::from_rgb(29, 23, 43),
+    card_bg: Color32::from_rgb(39, 32, 55),
+    hover_bg: Color32::from_rgb(52, 43, 74),
+    select_bg: Color32::from_rgb(70, 58, 103),
+    border: Color32::from_rgb(62, 52, 88),
+    accent: Color32::from_rgb(224, 64, 143),
+    text_weak: Color32::from_rgb(158, 150, 175),
 };
 
 const LIGHT: Palette = Palette {
@@ -74,6 +74,38 @@ fn colors() -> Palette {
         LIGHT
     }
 }
+
+/// Tint the native Windows title bar/border to match the theme via
+/// DWM (Windows 11+), so the top strip stops clashing with the app's
+/// colors. Silent no-op on older Windows or before the window exists.
+#[cfg(target_os = "windows")]
+fn tint_window_frame(color: Color32) {
+    use std::ffi::c_void;
+    type Hwnd = *mut c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, value: *const c_void, size: u32) -> i32;
+    }
+    let title: Vec<u16> = "Game Save Checkpoint\0".encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if hwnd.is_null() {
+        return;
+    }
+    // COLORREF is 0x00BBGGRR; attrs 34/35 are BORDER/CAPTION color.
+    let colorref: u32 =
+        color.r() as u32 | ((color.g() as u32) << 8) | ((color.b() as u32) << 16);
+    unsafe {
+        DwmSetWindowAttribute(hwnd, 35, &colorref as *const u32 as *const c_void, 4);
+        DwmSetWindowAttribute(hwnd, 34, &colorref as *const u32 as *const c_void, 4);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn tint_window_frame(_: Color32) {}
 
 /// Apply `config.theme` globally: egui's base `Visuals` plus our
 /// palette overrides, and the `DARK_MODE` flag `colors()` reads.
@@ -159,6 +191,7 @@ fn apply_theme(ctx: &egui::Context, theme: config::Theme) {
 
     ctx.set_visuals(visuals);
     DARK_MODE.store(dark, std::sync::atomic::Ordering::Relaxed);
+    tint_window_frame(p.panel_bg);
 }
 
 const C_RED: Color32 = Color32::from_rgb(239, 83, 80);
