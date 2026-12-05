@@ -50,6 +50,11 @@ pub struct Config {
     /// probing costs disk I/O on large libraries.
     #[serde(default)]
     pub show_game_icons: bool,
+    /// `trayOnClose:` — this app's own toggle (not a Ludusavi field).
+    /// When set, closing the window hides it to the system tray
+    /// instead of exiting; the UI fully sleeps while hidden.
+    #[serde(default)]
+    pub tray_on_close: bool,
     /// `verifiedSaves:` — game names the user manually confirmed as
     /// having correct save locations. Games in this set bypass the
     /// "config only / missing save data" orange warning state.

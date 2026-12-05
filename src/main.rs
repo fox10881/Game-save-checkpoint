@@ -441,6 +441,18 @@ struct CheckpointApp {
     /// Theme being edited in Settings + the last theme applied to egui.
     draft_theme: config::Theme,
     theme_applied: config::Theme,
+    /// Hidden-to-tray state: the window is invisible and `ui()` sleeps
+    /// (no widget tree built at all — see the early return in `ui`).
+    in_tray: bool,
+    /// Set when the user picks Quit from the tray menu — lets the real
+    /// close through instead of re-hiding to the tray.
+    force_quit: bool,
+    /// System tray icon + the ids of its two menu items.
+    tray: Option<tray_icon::TrayIcon>,
+    tray_show_id: Option<tray_icon::menu::MenuId>,
+    tray_quit_id: Option<tray_icon::menu::MenuId>,
+    /// Settings draft for `config.tray_on_close`.
+    draft_tray_on_close: bool,
     /// Settings toggle for game images (`showGameIcons`).
     draft_show_icons: bool,
     /// A cloud sync (rclone) is running on a worker thread.
@@ -547,6 +559,12 @@ impl CheckpointApp {
             custom_path_error: None,
             draft_language: i18n::LANGUAGE_ENGLISH.to_string(),
             draft_theme: config::Theme::Dark,
+            in_tray: false,
+            force_quit: false,
+            tray: None,
+            tray_show_id: None,
+            tray_quit_id: None,
+            draft_tray_on_close: false,
             draft_show_icons: false,
             cloud_syncing: false,
             draft_remote_name: String::new(),
@@ -1254,6 +1272,7 @@ impl CheckpointApp {
         };
         self.draft_theme = self.config.theme;
         self.draft_show_icons = self.config.show_game_icons;
+        self.draft_tray_on_close = self.config.tray_on_close;
         self.draft_remote_name = self.config.cloud_remote_id().unwrap_or_default();
         self.draft_cloud_path = self.config.cloud.path.clone();
         self.draft_rclone_path = self.config.apps.rclone.path.clone();
@@ -1275,6 +1294,7 @@ impl CheckpointApp {
         self.config.language = self.draft_language.clone();
         self.config.theme = self.draft_theme;
         self.config.show_game_icons = self.draft_show_icons;
+        self.config.tray_on_close = self.draft_tray_on_close;
         // Cloud block: renaming to the same id preserves whatever
         // Remote variant Ludusavi configured (credentials included);
         // a different name writes Remote::Custom.
@@ -1304,6 +1324,93 @@ impl CheckpointApp {
 
     /// Settings modal: backup directory + retention, backed by the
     /// shared Ludusavi `config.yaml`.
+    /// Create the tray icon on first use. Reuses the embedded app icon;
+    /// menu item ids are stored so clicks can be told apart.
+    fn ensure_tray(&mut self) {
+        if self.tray.is_some() {
+            return;
+        }
+        let Some(icon_data) = app_icon() else {
+            return;
+        };
+        let Ok(icon) =
+            tray_icon::Icon::from_rgba(icon_data.rgba, icon_data.width, icon_data.height)
+        else {
+            return;
+        };
+        let show_item = tray_icon::menu::MenuItem::new(tr("tray.show"), true, None);
+        let quit_item = tray_icon::menu::MenuItem::new(tr("tray.quit"), true, None);
+        self.tray_show_id = Some(show_item.id().clone());
+        self.tray_quit_id = Some(quit_item.id().clone());
+        let menu = tray_icon::menu::Menu::new();
+        let _ = menu.append(&show_item);
+        let _ = menu.append(&quit_item);
+        match tray_icon::TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip("Game Save Checkpoint")
+            .with_menu(Box::new(menu))
+            .build()
+        {
+            Ok(t) => {
+                log::info!("tray icon created");
+                self.tray = Some(t);
+            }
+            Err(e) => log::error!("tray icon failed: {e}"),
+        }
+    }
+
+    /// Hide the window into the tray. The next `ui()` call hits the
+    /// early return and the whole interface stops existing frame-wise.
+    fn enter_tray(&mut self, ctx: &egui::Context) {
+        self.ensure_tray();
+        self.in_tray = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        log::info!("hidden to tray");
+    }
+
+    fn exit_tray(&mut self, ctx: &egui::Context) {
+        self.in_tray = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+        log::info!("restored from tray");
+    }
+
+    /// Process tray-icon clicks and menu picks. A left click or
+    /// double-click restores the window; the menu offers explicit
+    /// Show/Quit. Runs in both visible and tray modes.
+    fn handle_tray_events(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            return;
+        }
+        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+            let restore = match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Down,
+                    ..
+                } => true,
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => true,
+                _ => false,
+            };
+            if restore && self.in_tray {
+                self.exit_tray(ctx);
+            }
+        }
+        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+            if Some(&event.id) == self.tray_show_id.as_ref() && self.in_tray {
+                self.exit_tray(ctx);
+            } else if Some(&event.id) == self.tray_quit_id.as_ref() {
+                self.force_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
@@ -1432,6 +1539,20 @@ impl CheckpointApp {
             rtl_label(
                 ui,
                 RichText::new(tr("settings.show_icons_hint"))
+                    .size(10.5)
+                    .color(colors().text_weak),
+            );
+
+            // Tray-on-close toggle — bound to `trayOnClose`.
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.draft_tray_on_close,
+                    RichText::new(tr("settings.tray_on_close")).strong(),
+                );
+            });
+            rtl_label(
+                ui,
+                RichText::new(tr("settings.tray_on_close_hint"))
                     .size(10.5)
                     .color(colors().text_weak),
             );
@@ -4481,6 +4602,28 @@ impl eframe::App for CheckpointApp {
             apply_theme(ui.ctx(), self.config.theme);
             self.theme_applied = self.config.theme;
         }
+
+        // X with tray-on-close enabled hides instead of exiting.
+        if ui.ctx().input(|i| i.viewport().close_requested())
+            && self.config.tray_on_close
+            && !self.force_quit
+            && !self.in_tray
+        {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.enter_tray(ui.ctx());
+        }
+        self.handle_tray_events(ui.ctx());
+
+        // Tray mode = near-zero resources: no widget tree is built at
+        // all, no images are fetched or decoded, no 150 ms busy timer.
+        // One wake per second is enough to notice tray clicks and keep
+        // backup/scan worker messages flowing to the log.
+        if self.in_tray {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            self.poll_messages(ui.ctx());
+            return;
+        }
+
         self.poll_messages(ui.ctx());
         self.poll_images(ui.ctx());
         if self.busy() {
