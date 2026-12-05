@@ -330,6 +330,9 @@ struct CheckpointApp {
     restore_rescan: Vec<String>,
     /// Game awaiting local-save deletion while the modal is open.
     pending_delete: Option<String>,
+    /// Config-only games detected in the pending backup while the
+    /// warning modal is open — the backup only starts on Continue.
+    pending_config_backup: Option<Vec<String>>,
     /// Game being edited in the "Set Custom Path" modal + the draft path.
     editing_custom_path: Option<String>,
     draft_custom_path: String,
@@ -439,6 +442,7 @@ impl CheckpointApp {
             show_restore_report: false,
             restore_rescan: vec![],
             pending_delete: None,
+            pending_config_backup: None,
             editing_custom_path: None,
             draft_custom_path: String::new(),
             custom_path_error: None,
@@ -515,7 +519,36 @@ impl CheckpointApp {
         });
     }
 
+    /// Backup entry point — gates on config-only (orange) targets:
+    /// their scan found nothing but ini/cfg files, which usually means
+    /// a wrong save path, so backing them up captures no real progress.
+    /// When any are present the warning modal opens instead and the
+    /// backup only starts once the user presses Continue.
     fn start_backup(&mut self, ctx: &egui::Context) {
+        if self.pending_config_backup.is_some() {
+            return;
+        }
+        let any_checked = self.games.iter().any(|x| x.checked);
+        let verified = &self.config.verified_saves;
+        let config_only: Vec<String> = self
+            .games
+            .iter()
+            .filter(|g| {
+                g.checked || (!any_checked && self.selected.as_deref() == Some(g.name.as_str()))
+            })
+            .filter(|g| g.scan.is_some())
+            .filter(|g| g.status(verified.contains(&g.name)) == Status::ConfigOnly)
+            .map(|g| g.name.clone())
+            .collect();
+
+        if !config_only.is_empty() {
+            self.pending_config_backup = Some(config_only);
+            return;
+        }
+        self.launch_backup(ctx);
+    }
+
+    fn launch_backup(&mut self, ctx: &egui::Context) {
         let targets: Vec<ScanInfo> = self
             .games
             .iter()
@@ -2039,6 +2072,71 @@ impl CheckpointApp {
             self.delete_local_saves(ctx, &name);
         } else if cancel {
             self.pending_delete = None;
+        }
+    }
+
+    /// Warning shown when Start Backup hits config-only (orange) games:
+    /// lists them so the user can spot wrong save paths, then either
+    /// proceeds with the full backup (Continue) or aborts it entirely.
+    fn config_backup_warn_window(&mut self, ctx: &egui::Context) {
+        let Some(names) = self.pending_config_backup.clone() else {
+            return;
+        };
+        let mut proceed = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("config_backup_warn_modal")).show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+            ui.label(
+                RichText::new(tr("backup.config_warn.title"))
+                    .size(17.0)
+                    .strong()
+                    .color(C_ORANGE),
+            );
+            ui.add_space(4.0);
+            rtl_label(
+                ui,
+                RichText::new(trf(
+                    "backup.config_warn.body",
+                    &[("count", &names.len())],
+                )),
+            );
+            ui.add_space(2.0);
+            for name in &names {
+                rtl_label(ui, RichText::new(format!("• {name}")).color(C_ORANGE));
+            }
+            ui.add_space(2.0);
+            rtl_label(
+                ui,
+                RichText::new(tr("backup.config_warn.hint"))
+                    .size(11.0)
+                    .color(colors().text_weak),
+            );
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(tr("common.continue")).strong())
+                            .min_size(Vec2::new(90.0, 26.0)),
+                    )
+                    .clicked()
+                {
+                    proceed = true;
+                }
+                if ui.button(tr("common.cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if proceed {
+            self.pending_config_backup = None;
+            self.launch_backup(ctx);
+        } else if cancel {
+            self.pending_config_backup = None;
         }
     }
 
@@ -4300,6 +4398,7 @@ impl eframe::App for CheckpointApp {
         self.restore_progress_window(ui.ctx());
         self.restore_report_window(ui.ctx());
         self.delete_confirm_window(ui.ctx());
+        self.config_backup_warn_window(ui.ctx());
         self.custom_path_window(ui.ctx());
     }
 }
