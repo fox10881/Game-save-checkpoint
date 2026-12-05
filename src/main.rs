@@ -43,25 +43,25 @@ struct Palette {
 }
 
 const DARK: Palette = Palette {
-    bg: Color32::from_rgb(15, 17, 21),
-    panel_bg: Color32::from_rgb(21, 24, 30),
-    card_bg: Color32::from_rgb(29, 33, 42),
-    hover_bg: Color32::from_rgb(36, 41, 53),
-    select_bg: Color32::from_rgb(39, 52, 73),
-    border: Color32::from_rgb(46, 52, 66),
-    accent: Color32::from_rgb(76, 139, 245),
-    text_weak: Color32::from_rgb(139, 147, 161),
+    bg: Color32::from_rgb(13, 17, 23),
+    panel_bg: Color32::from_rgb(21, 27, 35),
+    card_bg: Color32::from_rgb(28, 35, 48),
+    hover_bg: Color32::from_rgb(38, 46, 62),
+    select_bg: Color32::from_rgb(46, 61, 89),
+    border: Color32::from_rgb(42, 51, 66),
+    accent: Color32::from_rgb(83, 144, 245),
+    text_weak: Color32::from_rgb(139, 149, 167),
 };
 
 const LIGHT: Palette = Palette {
-    bg: Color32::from_rgb(240, 242, 247),
-    panel_bg: Color32::from_rgb(233, 236, 242),
+    bg: Color32::from_rgb(237, 240, 245),
+    panel_bg: Color32::from_rgb(245, 247, 250),
     card_bg: Color32::from_rgb(255, 255, 255),
-    hover_bg: Color32::from_rgb(220, 226, 236),
-    select_bg: Color32::from_rgb(197, 216, 245),
-    border: Color32::from_rgb(196, 203, 214),
-    accent: Color32::from_rgb(52, 112, 205),
-    text_weak: Color32::from_rgb(96, 104, 118),
+    hover_bg: Color32::from_rgb(228, 234, 243),
+    select_bg: Color32::from_rgb(211, 227, 252),
+    border: Color32::from_rgb(217, 225, 236),
+    accent: Color32::from_rgb(47, 111, 237),
+    text_weak: Color32::from_rgb(100, 116, 139),
 };
 
 /// `true` while the Dark palette is active.
@@ -77,6 +77,10 @@ fn colors() -> Palette {
 
 /// Apply `config.theme` globally: egui's base `Visuals` plus our
 /// palette overrides, and the `DARK_MODE` flag `colors()` reads.
+/// The overrides are the difference between stock egui (flat grey
+/// widgets, hard borders, zero depth) and a modern app: layered
+/// surfaces, hairline borders, larger corner radii, no hover
+/// expansion, and soft elevation shadows on windows/popups.
 fn apply_theme(ctx: &egui::Context, theme: config::Theme) {
     let dark = theme == config::Theme::Dark;
     let p = if dark { DARK } else { LIGHT };
@@ -85,12 +89,74 @@ fn apply_theme(ctx: &egui::Context, theme: config::Theme) {
     } else {
         egui::Visuals::light()
     };
+
+    // Layered surfaces: window -> panel -> card steps.
     visuals.panel_fill = p.panel_bg;
     visuals.window_fill = p.panel_bg;
     visuals.extreme_bg_color = p.bg;
     visuals.faint_bg_color = p.card_bg;
     visuals.hyperlink_color = p.accent;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+
+    // Soft elevation shadows — the biggest modern-depth cue.
+    let shadow_color = if dark {
+        Color32::from_black_alpha(110)
+    } else {
+        Color32::from_black_alpha(40)
+    };
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: shadow_color,
+    };
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 4],
+        blur: 12,
+        spread: 0,
+        color: shadow_color,
+    };
+
+    // Generous, consistent rounding.
+    let w_round = egui::CornerRadius::same(8);
+    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
+
+    // Hairline borders; no hover "growth" (expansion reads as dated).
+    let hairline = Stroke::new(1.0, p.border);
+    visuals.window_stroke = hairline;
+    let w = &mut visuals.widgets;
+    for v in [
+        &mut w.noninteractive,
+        &mut w.inactive,
+        &mut w.hovered,
+        &mut w.active,
+        &mut w.open,
+    ] {
+        v.corner_radius = w_round;
+        v.expansion = 0.0;
+    }
+    w.noninteractive.bg_stroke = hairline;
+    w.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
+    // Resting buttons/inputs sit on the card surface.
+    w.inactive.weak_bg_fill = p.card_bg;
+    w.inactive.bg_fill = p.card_bg;
+    w.inactive.bg_stroke = hairline;
+    // Hover lifts gently instead of flashing.
+    w.hovered.weak_bg_fill = p.hover_bg;
+    w.hovered.bg_fill = p.hover_bg;
+    w.hovered.bg_stroke = hairline;
+    // Pressed/open sink deeper.
+    w.active.weak_bg_fill = p.select_bg;
+    w.active.bg_fill = p.select_bg;
+    w.active.bg_stroke = hairline;
+    w.open.weak_bg_fill = p.hover_bg;
+    w.open.bg_fill = p.hover_bg;
+    w.open.bg_stroke = hairline;
+
+    // Text selection + input fields sit on the card surface.
+    visuals.selection.bg_fill = p.accent.linear_multiply(0.35);
+    visuals.text_edit_bg_color = Some(p.card_bg);
+
     ctx.set_visuals(visuals);
     DARK_MODE.store(dark, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1713,7 +1779,7 @@ impl CheckpointApp {
                         Frame::new()
                             .fill(colors().card_bg)
                             .stroke(Stroke::new(1.0, colors().border))
-                            .corner_radius(6)
+                            .corner_radius(8)
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
@@ -1918,7 +1984,7 @@ impl CheckpointApp {
                         Frame::new()
                             .fill(colors().card_bg)
                             .stroke(Stroke::new(1.0, colors().border))
-                            .corner_radius(6)
+                            .corner_radius(8)
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
@@ -2381,7 +2447,7 @@ impl CheckpointApp {
                     Frame::new()
                         .fill(colors().bg)
                         .stroke(Stroke::new(1.0, colors().border))
-                        .corner_radius(6)
+                        .corner_radius(8)
                         .inner_margin(Margin::same(3))
                         .show(ui, |ui| {
                             let backup = self.mode == Mode::Backup;
