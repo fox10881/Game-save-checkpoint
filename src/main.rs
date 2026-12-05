@@ -503,6 +503,13 @@ struct CheckpointApp {
     tray_quit_id: Option<tray_icon::menu::MenuId>,
     /// Settings draft for `config.tray_on_close`.
     draft_tray_on_close: bool,
+    /// Settings draft for `config.cloud.synchronize` (auto-sync toggle).
+    draft_auto_sync: bool,
+    /// Set when a backup pass finishes with the auto-sync toggle on:
+    /// the sync starts after the post-backup rescan completes, because
+    /// both workers share the single `rx` channel slot and would
+    /// overwrite each other if launched together.
+    auto_sync_pending: bool,
     /// Settings toggle for game images (`showGameIcons`).
     draft_show_icons: bool,
     /// A cloud sync (rclone) is running on a worker thread.
@@ -617,6 +624,8 @@ impl CheckpointApp {
             tray_show_id: None,
             tray_quit_id: None,
             draft_tray_on_close: false,
+            draft_auto_sync: true,
+            auto_sync_pending: false,
             draft_show_icons: false,
             cloud_syncing: false,
             draft_remote_name: String::new(),
@@ -1005,6 +1014,9 @@ impl CheckpointApp {
         // Games that wrote backups — rescan just these once the worker
         // finishes (status colors + timestamps refresh immediately).
         let mut post_backup_rescan: Vec<String> = vec![];
+        // Same deferral discipline as the rescan: starting the sync
+        // inside the loop would overwrite `self.rx` while it's borrowed.
+        let mut start_auto_sync = false;
         loop {
             let msg = match rx.try_recv() {
                 Ok(msg) => msg,
@@ -1068,6 +1080,13 @@ impl CheckpointApp {
                 Msg::ScanFinished { games, error } => {
                     self.scanning = false;
                     done = true;
+                    // Post-backup auto-sync chained behind the rescan:
+                    // the flag is only ever set when a rescan runs, so
+                    // this ScanFinished is its guaranteed completion.
+                    if self.auto_sync_pending {
+                        self.auto_sync_pending = false;
+                        start_auto_sync = true;
+                    }
                     match &error {
                         Some(e) => log::error!("scan finished with error: {e}"),
                         None => log::info!(
@@ -1161,6 +1180,18 @@ impl CheckpointApp {
                         .filter(|r| r.backup_name.is_some())
                         .map(|r| r.game_name.clone())
                         .collect();
+                    // Auto-sync (cloud.synchronize): only when something
+                    // was actually written — which is exactly when the
+                    // rescan runs, so the ScanFinished that follows is
+                    // guaranteed and the pending flag can't strand.
+                    if self.config.cloud.synchronize
+                        && !post_backup_rescan.is_empty()
+                        && self.config.cloud_remote_id().is_some()
+                        && !self.config.cloud.path.trim().is_empty()
+                        && !self.cloud_syncing
+                    {
+                        self.auto_sync_pending = true;
+                    }
                     done = true;
                 }
                 Msg::RestoreDone(report) => {
@@ -1286,6 +1317,13 @@ impl CheckpointApp {
         if !post_backup_rescan.is_empty() {
             self.start_rescan(ctx, post_backup_rescan);
         }
+        // Auto-sync fires only after the rescan's ScanFinished, never
+        // in the same pass as the rescan start — the two can't fight
+        // over the channel slot.
+        if start_auto_sync {
+            log::info!("backup finished — auto-sync to cloud starting");
+            self.start_cloud_sync(ctx);
+        }
     }
 
     /// Drain the image worker's results: upload decoded images as
@@ -1330,6 +1368,7 @@ impl CheckpointApp {
         self.draft_theme = self.config.theme;
         self.draft_show_icons = self.config.show_game_icons;
         self.draft_tray_on_close = self.config.tray_on_close;
+        self.draft_auto_sync = self.config.cloud.synchronize;
         self.draft_remote_name = self.config.cloud_remote_id().unwrap_or_default();
         self.draft_cloud_path = self.config.cloud.path.clone();
         self.draft_rclone_path = self.config.apps.rclone.path.clone();
@@ -1352,6 +1391,7 @@ impl CheckpointApp {
         self.config.theme = self.draft_theme;
         self.config.show_game_icons = self.draft_show_icons;
         self.config.tray_on_close = self.draft_tray_on_close;
+        self.config.cloud.synchronize = self.draft_auto_sync;
         // Cloud block: renaming to the same id preserves whatever
         // Remote variant Ludusavi configured (credentials included);
         // a different name writes Remote::Custom.
@@ -1765,6 +1805,18 @@ impl CheckpointApp {
                         .desired_width(130.0),
                 );
             });
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.draft_auto_sync,
+                    RichText::new(tr("cloud.auto_sync")).strong(),
+                );
+            });
+            rtl_label(
+                ui,
+                RichText::new(tr("cloud.auto_sync_hint"))
+                    .size(10.5)
+                    .color(colors().text_weak),
+            );
 
             if self.draft_backup_dir.trim().is_empty() {
                 ui.add_space(4.0);
@@ -4076,11 +4128,17 @@ fn arabic_font_definitions() -> egui::FontDefinitions {
     }
     // Extra coverage after Amiri (missing chars in the embedded font
     // fall through to these, worst case rendering isolated forms).
+    // Segoe UI Symbol is load-bearing: it's the only lightweight
+    // Windows font covering the UI's symbols (⚙ ✅ ❌ ✓ — probed
+    // 11/11 at 2.4 MB; the full Emoji font is 12.6 MB). It used to be
+    // reached implicitly through eframe's `system_fonts` fallback,
+    // which was dropped to save memory — so it's loaded explicitly.
     for (name, path) in [
         ("Traditional Arabic", "C:/Windows/Fonts/tradbdo.ttf"),
         ("Segoe UI", "C:/Windows/Fonts/segoeui.ttf"),
         ("Tahoma", "C:/Windows/Fonts/tahoma.ttf"),
         ("Arial", "C:/Windows/Fonts/arial.ttf"),
+        ("Segoe UI Symbol", "C:/Windows/Fonts/seguisym.ttf"),
     ] {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
@@ -4132,6 +4190,43 @@ fn browse_folder(initial: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every symbol the UI paints as text must resolve through the font
+    /// fallback chain — the same resolution egui does (first font in
+    /// the family list whose cmap covers the codepoint). Guards the
+    /// ⚙ settings gear and the ✅/❌/✓ summary marks against font
+    /// regressions; they rendered through eframe's `system_fonts`
+    /// before that feature was dropped for memory, and now depend on
+    //  the explicit Segoe UI Symbol fallback.
+    #[test]
+    fn ui_symbols_have_font_coverage() {
+        use ab_glyph::Font;
+        let defs = arabic_font_definitions();
+        // Segoe UI Symbol lives on Windows; the test is meaningless
+        // where it can't load — skip silently there.
+        if std::path::Path::new("C:/Windows/Fonts").exists() {
+            let symbols = ['⚙', '✅', '❌', '✓', '→', '←'];
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                let names = defs
+                    .families
+                    .get(&family)
+                    .expect("family must exist in font definitions");
+                for cp in symbols {
+                    let covered_by = names.iter().find(|n| {
+                        let data = &defs.font_data[*n];
+                        ab_glyph::FontRef::try_from_slice(data.font.as_ref().as_ref())
+                            .map(|f| f.glyph_id(cp).0 != 0)
+                            .unwrap_or(false)
+                    });
+                    assert!(
+                        covered_by.is_some(),
+                        "U+{:04X} '{cp}' has no covering font in {family:?} chain",
+                        cp as u32
+                    );
+                }
+            }
+        }
+    }
 
     /// A minimal row with explicit local-scan and backup file paths, so
     /// tests can exercise the file-type-aware "config only" heuristic.
