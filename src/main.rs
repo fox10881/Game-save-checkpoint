@@ -1,5 +1,48 @@
 #![windows_subsystem = "windows"]
 
+// mimalloc returns freed pages to the OS instead of hoarding them like
+// the default Windows heap — critical for us because every scan parses
+// the 17 MB manifest into hundreds of thousands of small nodes that are
+// dropped right after. With the system allocator that memory stayed
+// committed forever (~470 MB private after one scan).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// `mi_collect` is exported by the statically linked mimalloc C library
+// even though the Rust bindings don't declare it. Calling it with
+// force=true returns every free page to the OS immediately — mimalloc
+// otherwise purges lazily, and the scan thread exits before it ever
+// gets around to it, leaving hundreds of MB committed forever.
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+/// Return every free page to the OS. Measured effect after a full
+/// scan: private memory drops from ~278 MB to tens of MB — the parsed
+/// manifest (~54 MB live) plus serde_yaml's transient parse garbage
+/// (~700 MB peak!) is otherwise retained by the allocator indefinitely.
+fn release_memory() {
+    unsafe { mi_collect(true) }
+}
+
+/// Push the remaining working set out to standby memory — what Windows
+/// itself does when a window is minimized. Only meaningful in tray
+/// mode, where nothing runs: active use would just fault the pages
+/// straight back in.
+#[cfg(target_os = "windows")]
+fn trim_working_set() {
+    unsafe extern "system" {
+        fn K32EmptyWorkingSet(process: *mut core::ffi::c_void) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    }
+    unsafe {
+        K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_working_set() {}
+
 mod backup;
 mod cache;
 mod cloud;
@@ -444,6 +487,13 @@ struct CheckpointApp {
     /// Hidden-to-tray state: the window is invisible and `ui()` sleeps
     /// (no widget tree built at all — see the early return in `ui`).
     in_tray: bool,
+    /// Tracks worker activity across tray wakeups: when a scan/backup
+    /// finishes *while hidden*, its freed memory needs another collect
+    /// pass (the first trim at entry ran while the worker still held it).
+    tray_was_busy: bool,
+    /// Deferred re-trim a few seconds after entering the tray — catches
+    /// in-flight image downloads that finish right after the entry trim.
+    tray_retrim_at: Option<std::time::Instant>,
     /// Set when the user picks Quit from the tray menu — lets the real
     /// close through instead of re-hiding to the tray.
     force_quit: bool,
@@ -560,6 +610,8 @@ impl CheckpointApp {
             draft_language: i18n::LANGUAGE_ENGLISH.to_string(),
             draft_theme: config::Theme::Dark,
             in_tray: false,
+            tray_was_busy: false,
+            tray_retrim_at: None,
             force_quit: false,
             tray: None,
             tray_show_id: None,
@@ -913,7 +965,12 @@ impl CheckpointApp {
                 return;
             };
 
-            match Manifest::update(&ludusavi_cache, old_etag.as_deref()) {
+            let update_result = Manifest::update(&ludusavi_cache, old_etag.as_deref());
+            // A fresh download is validated with a full parse — same
+            // ~700 MB of serde_yaml churn as a scan. Hand it back before
+            // this worker exits.
+            release_memory();
+            match update_result {
                 Ok(update) => {
                     let now = chrono::Utc::now();
                     // Keep our own cache copy in sync so scans see fresh data.
@@ -1365,6 +1422,16 @@ impl CheckpointApp {
         self.ensure_tray();
         self.in_tray = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // Tray mode is the whole point of minimal resources: drop every
+        // decoded game image (they re-decode lazily from the disk cache
+        // when the window is restored), force the allocator to return
+        // free pages, then push what remains out of the working set —
+        // the same trim Windows applies to minimized apps.
+        self.image_cache.clear();
+        release_memory();
+        trim_working_set();
+        self.tray_was_busy = self.busy();
+        self.tray_retrim_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
         log::info!("hidden to tray");
     }
 
@@ -3284,6 +3351,11 @@ fn run_scan(
             }
         }
     };
+    // serde_yaml's parse of the 17 MB manifest churns through ~700 MB
+    // of transient garbage on top of the ~54 MB the parsed data
+    // actually keeps. Purge it NOW — the scan loop runs for minutes
+    // probing disk paths, no reason to carry the garbage through it.
+    release_memory();
 
     if manifest.0.is_empty() {
         // Defense in depth: `Manifest::load` already rejects empty
@@ -3448,6 +3520,13 @@ fn run_scan(
         );
     }
 
+    // The manifest is scan-scoped — drop it before finishing, then
+    // force the allocator to hand the pages back. Without the explicit
+    // collect the scan worker exits right after and mimalloc's lazy
+    // purge never runs for its heap, stranding ~200 MB indefinitely.
+    drop(manifest);
+    release_memory();
+
     send(Msg::ScanFinished {
         games: scanned,
         error: None,
@@ -3478,6 +3557,11 @@ fn run_rescan(
             }
         }
     };
+    // serde_yaml's parse of the 17 MB manifest churns through ~700 MB
+    // of transient garbage on top of the ~54 MB the parsed data
+    // actually keeps. Purge it NOW — the scan loop runs for minutes
+    // probing disk paths, no reason to carry the garbage through it.
+    release_memory();
     if manifest.0.is_empty() {
         send(Msg::ScanFinished {
             games: 0,
@@ -3589,6 +3673,11 @@ fn run_rescan(
             &send,
         );
     }
+
+    // Same end-of-scan handoff as run_scan: drop the manifest, return
+    // its pages to the OS, then report.
+    drop(manifest);
+    release_memory();
 
     send(Msg::ScanFinished {
         games: rescanned,
@@ -4621,6 +4710,23 @@ impl eframe::App for CheckpointApp {
         if self.in_tray {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
             self.poll_messages(ui.ctx());
+            // Reclaim memory a worker released *after* the entry trim —
+            // a scan/backup finishing while hidden, or the deferred pass
+            // for image downloads that were mid-flight at entry. Costs
+            // nothing otherwise: mi_collect on empty free lists is a
+            // microsecond-scale walk.
+            let busy = self.busy();
+            let retrim_due = self
+                .tray_retrim_at
+                .is_some_and(|at| std::time::Instant::now() >= at);
+            if (self.tray_was_busy && !busy) || retrim_due {
+                self.image_cache.clear();
+                release_memory();
+                trim_working_set();
+                self.tray_retrim_at = None;
+                log::info!("tray re-trim done (busy {busy})");
+            }
+            self.tray_was_busy = busy;
             return;
         }
 
