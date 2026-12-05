@@ -43,25 +43,25 @@ struct Palette {
 }
 
 const DARK: Palette = Palette {
-    bg: Color32::from_rgb(13, 17, 23),
-    panel_bg: Color32::from_rgb(21, 27, 35),
-    card_bg: Color32::from_rgb(28, 35, 48),
-    hover_bg: Color32::from_rgb(38, 46, 62),
-    select_bg: Color32::from_rgb(46, 61, 89),
-    border: Color32::from_rgb(42, 51, 66),
-    accent: Color32::from_rgb(83, 144, 245),
-    text_weak: Color32::from_rgb(139, 149, 167),
+    bg: Color32::from_rgb(20, 25, 33),
+    panel_bg: Color32::from_rgb(28, 34, 45),
+    card_bg: Color32::from_rgb(37, 45, 60),
+    hover_bg: Color32::from_rgb(48, 57, 75),
+    select_bg: Color32::from_rgb(57, 74, 105),
+    border: Color32::from_rgb(55, 64, 82),
+    accent: Color32::from_rgb(96, 154, 250),
+    text_weak: Color32::from_rgb(150, 160, 178),
 };
 
 const LIGHT: Palette = Palette {
-    bg: Color32::from_rgb(237, 240, 245),
-    panel_bg: Color32::from_rgb(245, 247, 250),
-    card_bg: Color32::from_rgb(255, 255, 255),
-    hover_bg: Color32::from_rgb(228, 234, 243),
-    select_bg: Color32::from_rgb(211, 227, 252),
-    border: Color32::from_rgb(217, 225, 236),
-    accent: Color32::from_rgb(47, 111, 237),
-    text_weak: Color32::from_rgb(100, 116, 139),
+    bg: Color32::from_rgb(224, 228, 235),
+    panel_bg: Color32::from_rgb(233, 236, 242),
+    card_bg: Color32::from_rgb(244, 246, 249),
+    hover_bg: Color32::from_rgb(215, 222, 233),
+    select_bg: Color32::from_rgb(198, 217, 246),
+    border: Color32::from_rgb(199, 208, 222),
+    accent: Color32::from_rgb(43, 102, 220),
+    text_weak: Color32::from_rgb(92, 106, 128),
 };
 
 /// `true` while the Dark palette is active.
