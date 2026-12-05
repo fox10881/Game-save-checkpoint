@@ -101,9 +101,6 @@ const C_GREEN: Color32 = Color32::from_rgb(102, 187, 106);
 const C_PURPLE: Color32 = Color32::from_rgb(171, 130, 224);
 const C_ORANGE: Color32 = Color32::from_rgb(255, 152, 0);
 
-/// Days before a backup is considered "old".
-const RECENT_BACKUP_DAYS: i64 = 7;
-
 /// Max image-fetch jobs dispatched per frame — trickles work to the
 /// background worker instead of queueing a whole library at once.
 const IMAGE_REQUESTS_PER_FRAME: usize = 6;
@@ -190,17 +187,17 @@ impl GameRow {
         } else {
             match self.latest_backup {
                 None => Status::NoBackup,
-                Some(when) => {
-                    // Green requires the backup to be both RECENT and
-                    // CURRENT — a backup that predates changed local
-                    // files is yellow regardless of its age.
+                Some(_) => {
+                    // Yellow is purely a CONTENT verdict. Age alone
+                    // never downgrades: the engine skips an unchanged
+                    // game as "no changes since last backup" and writes
+                    // nothing, so an old-but-identical backup can never
+                    // clear yellow — a dead loop. Green means the
+                    // content is synchronized, whenever it was copied.
                     if self.needs_backup() {
                         Status::OldBackup
-                    } else if chrono::Utc::now() - when <= chrono::Duration::days(RECENT_BACKUP_DAYS)
-                    {
-                        Status::RecentBackup
                     } else {
-                        Status::OldBackup
+                        Status::RecentBackup
                     }
                 }
             }
@@ -3895,6 +3892,29 @@ mod tests {
         // (config-only heuristic fires on installed+empty scan, so the
         // bypass via `verified` is what exposes the color here)
         assert!(matches!(g.status(true), Status::RecentBackup));
+    }
+
+    /// Backup AGE alone never downgrades status: the engine skips an
+    /// unchanged game as "no changes since last backup" and writes
+    /// nothing, so a month-old identical backup would sit yellow
+    /// forever if age counted. Synced content is green whenever it
+    /// was copied.
+    #[test]
+    fn old_backup_with_identical_content_is_green() {
+        use std::time::{Duration, SystemTime};
+        let ancient_backup = chrono::Utc::now() - chrono::Duration::days(45);
+        let mut g = row(true, &["C:/s/a.sav"], &[], Some(ancient_backup));
+        g.scan.as_mut().unwrap().found_files.values_mut().for_each(|f| {
+            f.change = ScanChange::Same;
+            f.mtime = Some(SystemTime::now() - Duration::from_secs(3600));
+        });
+        assert!(matches!(g.status(false), Status::RecentBackup));
+
+        // Same ancient backup, content actually diverged -> yellow.
+        g.scan.as_mut().unwrap().found_files.values_mut().for_each(|f| {
+            f.change = ScanChange::Different;
+        });
+        assert!(matches!(g.status(false), Status::OldBackup));
     }
 
     /// Restore-source resolution: empty folds to the backup dir, a

@@ -29,7 +29,7 @@ contents — not just "does a backup exist".
 |---|---|---|
 | 🔴 | **Red — No Backup** | Game detected locally, but never backed up. |
 | 🟡 | **Yellow — Needs Backup / Old Backup** | Local files are newer than the newest snapshot, or file content diverged from it (strict timestamp + hash check). A (differential) backup is due. |
-| 🟢 | **Green — Recent Backup** | Fully synchronized — the backup strictly matches local progress (hash-verified, so restored files with preserved old timestamps still count). |
+| 🟢 | **Green — Synced** | Fully synchronized — the backup strictly matches local progress (hash-verified, so restored files with preserved old timestamps still count). Content-only verdict: backup age alone never downgrades a game to yellow. |
 | 🟣 | **Purple — Not Installed** | A backup exists in the vault, but the game is not currently installed on the system. |
 | 🟠 | **Orange — Config Only** | Smart heuristic warning! The scan — or the backup itself — contains only config-type files (`.ini`, `.cfg`, `.json`, …), no actual save data. Dismiss per game with **Verify Saves**. |
 
