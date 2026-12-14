@@ -312,6 +312,9 @@ struct GameRow {
     /// raw "local save" date lies about staleness; this flag is how
     /// the UI knows the dates differ but the content doesn't.
     synced: bool,
+    /// Exists only via `customGames` (no manifest entry) — the inverse
+    /// of Add Game applies, so the details panel offers removal.
+    custom_only: bool,
 }
 
 impl GameRow {
@@ -414,6 +417,7 @@ enum Msg {
         restorable_at: Option<chrono::DateTime<chrono::Utc>>,
         backup_files: Vec<(String, u64)>,
         synced: bool,
+        custom_only: bool,
     },
     ScanFinished {
         games: usize,
@@ -472,6 +476,11 @@ struct CheckpointApp {
     restore_rescan: Vec<String>,
     /// Game awaiting local-save deletion while the modal is open.
     pending_delete: Option<String>,
+    /// Game awaiting list-removal confirmation: (name, backup bytes
+    /// measured at click time so the checkbox can quote the size).
+    pending_remove: Option<(String, u64)>,
+    /// Checkbox inside the removal modal: wipe the game's backups too.
+    remove_with_backups: bool,
     /// Config-only games detected in the pending backup while the
     /// warning modal is open — the backup only starts on Continue.
     pending_config_backup: Option<Vec<String>>,
@@ -616,6 +625,8 @@ impl CheckpointApp {
             show_restore_report: false,
             restore_rescan: vec![],
             pending_delete: None,
+            pending_remove: None,
+            remove_with_backups: false,
             pending_config_backup: None,
             editing_custom_path: None,
             draft_custom_path: String::new(),
@@ -1060,6 +1071,7 @@ impl CheckpointApp {
                     restorable_at,
                     backup_files,
                     synced,
+                    custom_only,
                 } => {
                     let checked = match self.mode {
                         Mode::Backup => installed && !scan.found_files.is_empty(),
@@ -1076,6 +1088,7 @@ impl CheckpointApp {
                         restorable_at,
                         backup_files,
                         synced,
+                        custom_only,
                     };
                     if let Some(existing) = self.games.iter_mut().find(|g| g.name == name) {
                         *existing = row;
@@ -2554,6 +2567,134 @@ impl CheckpointApp {
         self.start_scan(ctx);
     }
 
+    // ---------- remove custom game ----------
+    /// "Remove Game" confirmation — the inverse of Add Game: strips
+    /// the `customGames` entry so the game leaves the list. The backup
+    /// deletion is opt-in via checkbox, since backups are exactly what
+    /// the user may still want after uninstalling or correcting a bad
+    /// entry.
+    fn remove_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some((name, backup_bytes)) = self.pending_remove.clone() else {
+            return;
+        };
+
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("remove_confirm_modal")).show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+            ui.label(RichText::new(tr("removegame.title")).size(17.0).strong());
+            ui.add_space(4.0);
+            rtl_label(ui, RichText::new(trf("removegame.warn", &[("name", &name)])));
+            rtl_label(
+                ui,
+                RichText::new(tr("removegame.saves_safe"))
+                    .size(11.0)
+                    .color(colors().text_weak),
+            );
+
+            ui.add_space(4.0);
+            let mut with_backups = self.remove_with_backups;
+            let checkbox_label = if backup_bytes > 0 {
+                trf(
+                    "removegame.also_backups_sized",
+                    &[("size", &human_bytes(backup_bytes))],
+                )
+            } else {
+                tr("removegame.also_backups").to_string()
+            };
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut with_backups, &checkbox_label).changed() {
+                    self.remove_with_backups = with_backups;
+                }
+            });
+            if self.remove_with_backups {
+                rtl_label(
+                    ui,
+                    RichText::new(tr("removegame.backups_warn"))
+                        .size(11.0)
+                        .color(C_RED),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(tr("common.delete")).strong())
+                            .fill(C_RED)
+                            .min_size(Vec2::new(90.0, 26.0)),
+                    )
+                    .clicked()
+                {
+                    confirm = true;
+                }
+                if ui.button(tr("common.cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if confirm {
+            let with_backups = self.remove_with_backups;
+            self.pending_remove = None;
+            self.remove_with_backups = false;
+            self.remove_game(&name, with_backups);
+        } else if cancel {
+            self.pending_remove = None;
+            self.remove_with_backups = false;
+        }
+    }
+
+    /// Strip the custom entry and drop the row in place — no rescan:
+    /// without the config entry the game cannot produce scan output
+    /// anyway. When `with_backups`, wipe the game's folder in both the
+    /// primary backup dir and the restore mirror (when separate).
+    fn remove_game(&mut self, name: &str, with_backups: bool) {
+        let mut backups_removed = false;
+        let mut backup_errs: Vec<String> = vec![];
+        if with_backups {
+            let backup_dir = resolve_portable(&self.config.backup.path);
+            let restore_dir = effective_restore_dir(&self.config);
+            let mut bases = vec![backup_dir.clone()];
+            if normalize(&restore_dir.to_string_lossy()) != normalize(&backup_dir.to_string_lossy())
+            {
+                bases.push(restore_dir);
+            }
+            for base in bases {
+                let folder = BackupLayout::new(base).game_folder(name);
+                if folder.is_dir() {
+                    match std::fs::remove_dir_all(&folder) {
+                        Ok(()) => backups_removed = true,
+                        Err(e) => backup_errs.push(format!("{e}")),
+                    }
+                }
+            }
+        }
+
+        self.config.remove_custom_game(name);
+        let saved = self.config.save().is_ok();
+
+        self.games.retain(|g| g.name != name);
+        if self.selected.as_deref() == Some(name) {
+            self.selected = None;
+        }
+        self.status_line = if !saved {
+            trf("removegame.save_failed", &[("name", &name)])
+        } else if !backup_errs.is_empty() {
+            trf(
+                "removegame.done_backup_errors",
+                &[("name", &name), ("errs", &backup_errs.join("; "))],
+            )
+        } else if with_backups && backups_removed {
+            trf("removegame.done_with_backups", &[("name", &name)])
+        } else {
+            trf("removegame.done", &[("name", &name)])
+        };
+    }
+
     // ---------- custom save path ----------
     /// "Set Custom Path" modal — writes a `customGames` entry into the
     /// shared `config.yaml` (same as Ludusavi's UI), then rescans.
@@ -3156,6 +3297,7 @@ impl CheckpointApp {
         let mut delete_clicked = false;
         let mut custom_clicked = false;
         let mut verify_clicked = false;
+        let mut remove_clicked = false;
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -3210,6 +3352,16 @@ impl CheckpointApp {
                     }
                     if ui.button(tr("details.custom_path")).clicked() {
                         custom_clicked = true;
+                    }
+                    // Inverse of Add Game — only meaningful for games
+                    // that exist solely via customGames; manifest games
+                    // would reappear at the next scan anyway.
+                    if row.custom_only
+                        && ui
+                            .button(RichText::new(tr("details.remove_game")).color(C_RED))
+                            .clicked()
+                    {
+                        remove_clicked = true;
                     }
                     // Manual override for the orange "config only"
                     // heuristic — persists the game in config.verifiedSaves.
@@ -3450,6 +3602,17 @@ impl CheckpointApp {
         if delete_clicked {
             self.pending_delete = self.selected.clone();
         }
+        if remove_clicked && let Some(name) = self.selected.clone() {
+            let backup_dir = resolve_portable(&self.config.backup.path);
+            let restore_dir = effective_restore_dir(&self.config);
+            let mut bytes = dir_size(&BackupLayout::new(backup_dir.clone()).game_folder(&name));
+            if normalize(&restore_dir.to_string_lossy()) != normalize(&backup_dir.to_string_lossy())
+            {
+                bytes += dir_size(&BackupLayout::new(restore_dir).game_folder(&name));
+            }
+            self.remove_with_backups = false;
+            self.pending_remove = Some((name, bytes));
+        }
         if custom_clicked && let Some(name) = self.selected.clone() {
             self.draft_custom_path = self
                 .config
@@ -3477,6 +3640,29 @@ impl CheckpointApp {
 /// back can never destroy data, while a stale path — e.g. one seeded
 /// from another machine — would otherwise just look "empty" and hide
 /// every backup. Relative paths resolve against the exe dir.
+/// Total bytes under `dir` — metadata-only walk, so even multi-GB
+/// backup folders cost milliseconds. Missing dirs are zero.
+fn dir_size(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
 fn effective_restore_dir(config: &Config) -> PathBuf {
     let backup = resolve_portable(&config.backup.path);
     let configured = config.restore.path.trim();
@@ -3662,6 +3848,7 @@ fn run_scan(
             &restore_games,
             &layout,
             &restore_layout,
+            false,
             &send,
         );
     }
@@ -3691,6 +3878,7 @@ fn run_scan(
             &restore_games,
             &layout,
             &restore_layout,
+            true,
             &send,
         );
     }
@@ -3802,6 +3990,7 @@ fn run_rescan(
     for name in &names {
         let custom = custom_index.get(name.as_str()).copied();
         let manifest_game = manifest.0.get(name.as_str());
+        let custom_only = manifest_game.is_none() && custom.is_some();
         // Same custom-path semantics as run_scan: `override` replaces
         // the manifest paths, `extend` merges into them; a custom-only
         // game (no manifest entry) scans its own paths.
@@ -3845,6 +4034,7 @@ fn run_rescan(
             &restore_games,
             &layout,
             &restore_layout,
+            custom_only,
             &send,
         );
     }
@@ -3873,6 +4063,7 @@ fn scan_and_emit(
     restore_games: &BTreeMap<String, chrono::DateTime<chrono::Utc>>,
     layout: &BackupLayout,
     restore_layout: &BackupLayout,
+    custom_only: bool,
     send: &dyn Fn(Msg),
 ) {
     // Change detection compares against the NEWEST snapshot's
@@ -3952,6 +4143,7 @@ fn scan_and_emit(
         restorable_at,
         backup_files,
         synced,
+        custom_only,
     });
 }
 
@@ -3975,6 +4167,7 @@ fn debug_scan() {
             restorable_at,
             backup_files,
             synced,
+            custom_only: _,
         } => {
             log::info!(
                 "[row] {} | installed={} | files={} | size={} | backup={:?} | restorable={:?} | backup_files={} | synced={}",
@@ -4387,6 +4580,7 @@ mod tests {
             restorable_at: None,
             backup_files: backup_paths.iter().map(|p| (p.to_string(), 4u64)).collect(),
             synced: false,
+            custom_only: false,
         }
     }
 
@@ -4964,6 +5158,7 @@ impl eframe::App for CheckpointApp {
         self.restore_progress_window(ui.ctx());
         self.restore_report_window(ui.ctx());
         self.delete_confirm_window(ui.ctx());
+        self.remove_confirm_window(ui.ctx());
         self.config_backup_warn_window(ui.ctx());
         self.custom_path_window(ui.ctx());
         self.add_game_window(ui.ctx());

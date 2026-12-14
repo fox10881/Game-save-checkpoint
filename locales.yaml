@@ -45,6 +45,7 @@ en:
   # --- details panel ---
   details.pick_game: "Select a game from the list to inspect its save files."
   details.delete_saves: "Delete Local Saves"
+  details.remove_game: "Remove Game"
   details.custom_path: "Set Custom Path"
   details.custom_path_label: "Custom path: {path}"
   details.verify_saves: "Verify Saves"
@@ -168,6 +169,18 @@ en:
   delete.done: "Deleted {deleted} save file(s) for {name}. Rescanning..."
   delete.done_errors: "Deleted {deleted} of {total} file(s) for {name}; {errors} failed: {errs}"
 
+  # --- remove custom game modal ---
+  removegame.title: "Remove Game?"
+  removegame.warn: "{name} will be removed from the game list."
+  removegame.saves_safe: "Local save files are not affected."
+  removegame.also_backups: "Also delete backups"
+  removegame.also_backups_sized: "Also delete backups ({size})"
+  removegame.backups_warn: "Backups will be permanently deleted. This cannot be undone."
+  removegame.done: "{name} removed from the list."
+  removegame.done_with_backups: "{name} removed from the list; backups deleted."
+  removegame.done_backup_errors: "{name} removed, but backup deletion failed: {errs}"
+  removegame.save_failed: "Could not save config — {name} may reappear after restart."
+
   # --- custom path modal ---
   custom.title: "Set Custom Path"
   custom.dir_label: "Save directory for {name}:"
@@ -260,6 +273,7 @@ ar:
   # --- details panel ---
   details.pick_game: "اختر لعبة من القائمة لعرض ملفات حفظها."
   details.delete_saves: "حذف ملفات الحفظ المحلية"
+  details.remove_game: "إزالة اللعبة"
   details.custom_path: "تعيين مسار مخصص"
   details.custom_path_label: "المسار المخصص: {path}"
   details.verify_saves: "تأكيد صحة الملفات"
@@ -382,6 +396,18 @@ ar:
   delete.none: "لم يتم العثور على ملفات حفظ محلية لـ {name}."
   delete.done: "تم حذف {deleted} ملفًا لـ {name}. جارٍ إعادة الفحص..."
   delete.done_errors: "تم حذف {deleted} من {total} ملفًا لـ {name}؛ فشل {errors}: {errs}"
+
+  # --- remove custom game modal ---
+  removegame.title: "إزالة اللعبة؟"
+  removegame.warn: "ستُزال {name} من قائمة الألعاب."
+  removegame.saves_safe: "ملفات الحفظ المحلية لن تتأثر."
+  removegame.also_backups: "حذف النسخ الاحتياطية أيضاً"
+  removegame.also_backups_sized: "حذف النسخ الاحتياطية أيضاً ({size})"
+  removegame.backups_warn: "ستُحذف النسخ الاحتياطية نهائياً. لا يمكن التراجع عن هذا."
+  removegame.done: "أُزيلت {name} من القائمة."
+  removegame.done_with_backups: "أُزيلت {name} من القائمة وحُذفت نسخها الاحتياطية."
+  removegame.done_backup_errors: "أُزيلت {name} لكن حذف النسخ الاحتياطية فشل: {errs}"
+  removegame.save_failed: "تعذر حفظ الإعدادات — قد تعود {name} بعد إعادة التشغيل."
 
   # --- custom path modal ---
   custom.title: "تعيين مسار مخصص"
