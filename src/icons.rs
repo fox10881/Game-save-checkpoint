@@ -143,15 +143,13 @@ fn steam_cache_path(cache_dir: &Path, app_id: u32) -> PathBuf {
     cache_dir.join("images").join(format!("{app_id}.jpg"))
 }
 
-/// The wide Steam header image (460x215) for `app_id`: disk cache hit
-/// first, otherwise one GET against Steam's CDN which is then written
-/// to the cache so it is never fetched twice.
-fn steam_header(app_id: u32, cache_dir: &Path) -> Option<ColorImage> {
-    let disk = steam_cache_path(cache_dir, app_id);
+/// Download-and-cache image primitive shared by both URL schemes:
+/// disk hit first, otherwise one capped GET written back to the cache.
+fn image_from_url_or_cache(url: &str, disk: &Path) -> Option<ColorImage> {
     let bytes = if disk.is_file() {
-        std::fs::read(&disk).ok()?
+        std::fs::read(disk).ok()?
     } else {
-        let response = ureq::get(&steam_header_url(app_id))
+        let response = ureq::get(url)
             .timeout(std::time::Duration::from_secs(8))
             .call()
             .ok()?;
@@ -175,8 +173,163 @@ fn steam_header(app_id: u32, cache_dir: &Path) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied([w, h], img.as_raw()))
 }
 
-/// Full fallback chain for the card image: Steam CDN header (when the
-/// game has a `steam.id`), else the embedded exe icon.
+/// The wide Steam header image (460x215) for `app_id` via the classic
+/// unversioned CDN path — which still works for older games, and (the
+/// important part) reads the disk cache regardless of which scheme the
+/// bytes originally came through.
+fn steam_header(app_id: u32, cache_dir: &Path) -> Option<ColorImage> {
+    image_from_url_or_cache(&steam_header_url(app_id), &steam_cache_path(cache_dir, app_id))
+}
+
+/// One cached name→image resolution. Steam moved to hash-versioned
+/// asset URLs in their CDN (`apps/<id>/<hash>/header.jpg`), so the
+/// appid alone is no longer enough — the exact header URL must be
+/// remembered too. `id == 0` or an empty `url` are negative cache:
+/// non-Steam games and header-less entries cost one lookup ever, not
+/// one per launch.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CachedImage {
+    id: u32,
+    #[serde(default)]
+    url: String,
+}
+
+/// Name-based image-resolution cache — custom games and manifest
+/// stubs carry no `steam.id`, so both the appid AND its hash-versioned
+/// header URL come from the store's own APIs, kept on disk forever.
+fn appid_cache_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("images").join("appids.yaml")
+}
+
+fn load_appid_cache(cache_dir: &Path) -> std::collections::BTreeMap<String, CachedImage> {
+    let path = appid_cache_path(cache_dir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return std::collections::BTreeMap::new();
+    };
+    serde_yaml::from_str(&text).unwrap_or_default()
+}
+
+fn save_appid_cache(cache_dir: &Path, map: &std::collections::BTreeMap<String, CachedImage>) {
+    let path = appid_cache_path(cache_dir);
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+        && let Ok(text) = serde_yaml::to_string(map)
+    {
+        std::fs::write(&path, text).ok();
+    }
+}
+
+/// Alphanumeric-only lowercase comparison key — store pages decorate
+/// names with ™/® and punctuation users never type.
+fn name_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Pick the appid out of a storesearch response: exact normalized name
+/// match first (skips DLC/soundtrack noise), otherwise the first `app`
+/// item at all. Pure — unit-tested with canned payloads.
+fn pick_appid(json: &ureq::serde_json::Value, query: &str) -> Option<u32> {
+    let items = json.get("items")?.as_array()?;
+    let want = name_key(query);
+    let mut first_app: Option<u32> = None;
+    for item in items {
+        if item.get("type").and_then(|t| t.as_str()) != Some("app") {
+            continue;
+        }
+        let id = item.get("id").and_then(|i| i.as_u64()).map(|i| i as u32);
+        let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        if let (Some(id), true) = (id, name_key(name) == want) {
+            return Some(id);
+        }
+        if first_app.is_none() {
+            first_app = id;
+        }
+    }
+    first_app
+}
+
+/// The storesearch endpoint — same one the store website itself uses.
+fn search_appid_by_name(name: &str) -> Option<u32> {
+    ureq::get("https://store.steampowered.com/api/storesearch/")
+        .query("term", name)
+        .query("cc", "US")
+        .query("l", "english")
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .ok()
+        .and_then(|r| r.into_json::<ureq::serde_json::Value>().ok())
+        .and_then(|json| pick_appid(&json, name))
+}
+
+/// appdetails → `header_image`: the hash-versioned 460x215 URL. Under
+/// Steam's current CDN each asset carries its own hash, so this is the
+/// ONLY reliable way to reach header.jpg for newer games — the classic
+/// unversioned path 404s for them (verified: Resident Evil Requiem,
+/// Phantom Blade Zero). The `?t=` cache-buster is stripped; the plain
+/// URL serves fine without it.
+fn fetch_header_image_url(app_id: u32) -> Option<String> {
+    let url = format!("https://store.steampowered.com/api/appdetails?appids={app_id}&filters=basic");
+    let json = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .ok()?
+        .into_json::<ureq::serde_json::Value>()
+        .ok()?;
+    let raw = json
+        .get(app_id.to_string())?
+        .get("data")?
+        .get("header_image")?
+        .as_str()?;
+    Some(raw.split('?').next().unwrap_or(raw).to_string())
+}
+
+/// Resolve a game to `(appid, hash-versioned header URL)` — disk cache
+/// first, otherwise the API chain: storesearch for the appid when the
+/// manifest didn't provide one, then appdetails for the real image
+/// URL. Negative results are cached too (id 0 / empty url), so a game
+/// with no Steam presence costs exactly two failed requests forever.
+fn resolve_image_url(
+    name: &str,
+    steam_id: Option<u32>,
+    cache_dir: &Path,
+) -> Option<(u32, String)> {
+    let key = name_key(name);
+    if key.is_empty() {
+        return None;
+    }
+    let mut cache = load_appid_cache(cache_dir);
+    if let Some(cached) = cache.get(&key) {
+        return if cached.id != 0 && !cached.url.is_empty() {
+            Some((cached.id, cached.url.clone()))
+        } else {
+            None
+        };
+    }
+
+    let id = steam_id.or_else(|| search_appid_by_name(name));
+    let entry = match id {
+        Some(id) => {
+            let url = fetch_header_image_url(id).unwrap_or_default();
+            CachedImage { id, url }
+        }
+        None => CachedImage {
+            id: 0,
+            url: String::new(),
+        },
+    };
+    let resolved = (entry.id != 0 && !entry.url.is_empty()).then(|| (entry.id, entry.url.clone()));
+    cache.insert(key, entry);
+    save_appid_cache(cache_dir, &cache);
+    resolved
+}
+
+/// Full fallback chain for the card image: classic CDN header (which
+/// also reads every disk-cached file regardless of origin scheme),
+/// then the storesearch+appdetails resolution for hash-versioned
+/// assets, else the embedded exe icon.
 pub fn fetch_game_image(
     game_name: &str,
     steam_id: Option<u32>,
@@ -188,12 +341,82 @@ pub fn fetch_game_image(
     {
         return Some(img);
     }
+    // Reached when there's no manifest appid (custom games, stubs) OR
+    // the classic unversioned path 404s — Steam's hash-versioned CDN
+    // scheme broke the old URL for newer titles either way.
+    if let Some((id, url)) = resolve_image_url(game_name, steam_id, cache_dir)
+        && let Some(img) = image_from_url_or_cache(&url, &steam_cache_path(cache_dir, id))
+    {
+        return Some(img);
+    }
     icon_for_game(game_name, hint_dir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_appid_prefers_exact_match_over_dlc() {
+        // Canned storesearch payload shaped like the real one: the game
+        // itself first, then DLC noise — plus a trademark-decorated
+        // exact match further down.
+        let json = ureq::serde_json::json!({
+            "total": 3,
+            "items": [
+                {"type": "app", "name": "Some Other Game - Deluxe Kit", "id": 111},
+                {"type": "app", "name": "Resident Evil™ Requiem", "id": 3764200},
+                {"type": "dlc", "name": "Resident Evil Requiem - Deluxe Kit", "id": 3990820},
+            ]
+        });
+        // Exact (normalized) match wins even though it's not first.
+        assert_eq!(pick_appid(&json, "Resident Evil Requiem"), Some(3764200));
+    }
+
+    #[test]
+    fn pick_appid_falls_back_to_first_app() {
+        let json = ureq::serde_json::json!({
+            "items": [
+                {"type": "video", "name": "Trailer", "id": 1},
+                {"type": "app", "name": "Completely Different", "id": 42},
+            ]
+        });
+        assert_eq!(pick_appid(&json, "nonexistent query"), Some(42));
+        // No app items at all → nothing.
+        let empty = ureq::serde_json::json!({"items": [{"type": "dlc", "name": "x", "id": 7}]});
+        assert_eq!(pick_appid(&empty, "x"), None);
+        let total_empty = ureq::serde_json::json!({"items": []});
+        assert_eq!(pick_appid(&total_empty, "x"), None);
+    }
+
+    #[test]
+    fn appid_cache_negative_entries_mean_none() {
+        let dir = std::env::temp_dir().join(format!("gsc_appids_{}", std::process::id()));
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "notongsin".to_string(),
+            CachedImage {
+                id: 0,
+                url: String::new(),
+            },
+        );
+        map.insert(
+            "realgame".to_string(),
+            CachedImage {
+                id: 123,
+                url: "https://example/header.jpg".to_string(),
+            },
+        );
+        save_appid_cache(&dir, &map);
+        let loaded = load_appid_cache(&dir);
+        assert_eq!(loaded.get("notongsin").map(|c| c.id), Some(0));
+        assert_eq!(loaded.get("realgame").map(|c| c.id), Some(123));
+        assert_eq!(
+            loaded.get("realgame").map(|c| c.url.as_str()),
+            Some("https://example/header.jpg")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn find_exe_prefers_matching_name_and_ignores_helpers() {
