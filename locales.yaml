@@ -176,6 +176,14 @@ en:
   custom.remove: "Remove Override"
   custom.set: "Custom path set for {name} ({path}). Rescanning..."
   custom.removed: "Custom path removed for {name}. Rescanning..."
+  addgame.button: "+ Add Game"
+  addgame.button_hint: "Add a game the scan cannot find — enter its name and save folder manually"
+  addgame.title: "Add Game Manually"
+  addgame.name_label: "Game name"
+  addgame.path_label: "Save folder"
+  addgame.hint: "For games the scan cannot find: repacks whose emulators redirect saves (GSE Saves, RUNE), or games missing from the PCGamingWiki manifest. Pick the folder that contains the save files themselves."
+  addgame.path_missing: "Path does not exist: {path}"
+  addgame.added: "Added {name} — scanning it now..."
 
   # --- scan / worker messages ---
   scan.progress: "Scanning {scanned}/{total}: {name}"
@@ -383,6 +391,14 @@ ar:
   custom.remove: "إزالة التجاوز"
   custom.set: "تم تعيين مسار مخصص لـ {name} ({path}). جارٍ إعادة الفحص..."
   custom.removed: "تمت إزالة المسار المخصص لـ {name}. جارٍ إعادة الفحص..."
+  addgame.button: "+ إضافة لعبة"
+  addgame.button_hint: "أضف لعبة لا يستطيع الفحص إيجادها — أدخل اسمها ومجلد حفظها يدوياً"
+  addgame.title: "إضافة لعبة يدوياً"
+  addgame.name_label: "اسم اللعبة"
+  addgame.path_label: "مجلد الحفظ"
+  addgame.hint: "للألعاب التي لا يستطيع الفحص إيجادها: النسخ المعاد تغليفها التي تحوّل محاكياتها الحفظ (GSE Saves، RUNE)، أو ألعاب غير موجودة في بيانات PCGamingWiki. اختر المجلد الذي يحوي ملفات الحفظ نفسها."
+  addgame.path_missing: "المسار غير موجود: {path}"
+  addgame.added: "أُضيفت {name} — جارٍ فحصها..."
 
   # --- scan / worker messages ---
   scan.progress: "جارٍ الفحص {scanned}/{total}: {name}"

@@ -479,6 +479,12 @@ struct CheckpointApp {
     editing_custom_path: Option<String>,
     draft_custom_path: String,
     custom_path_error: Option<String>,
+    /// "Add Game Manually" modal state — for games the scan can't find
+    /// (repacks with emulator-redirected saves, non-standard locations).
+    adding_game: bool,
+    draft_game_name: String,
+    draft_game_path: String,
+    add_game_error: Option<String>,
     /// Language tag being edited in Settings (e.g. `en-US`, `ar-SA`).
     draft_language: String,
     /// Theme being edited in Settings + the last theme applied to egui.
@@ -614,6 +620,10 @@ impl CheckpointApp {
             editing_custom_path: None,
             draft_custom_path: String::new(),
             custom_path_error: None,
+            adding_game: false,
+            draft_game_name: String::new(),
+            draft_game_path: String::new(),
+            add_game_error: None,
             draft_language: i18n::LANGUAGE_ENGLISH.to_string(),
             draft_theme: config::Theme::Dark,
             in_tray: false,
@@ -2639,6 +2649,99 @@ impl CheckpointApp {
         }
     }
 
+    /// "Add Game Manually" modal — name + save path, written as a
+    /// `customGames` entry (same store as Set Custom Path), then a
+    /// targeted rescan of just that game. Covers games the manifest
+    /// scan can never find: repacks whose emulators redirect saves
+    /// (GSE Saves, RUNE), games with no manifest entry at all.
+    fn add_game_window(&mut self, ctx: &egui::Context) {
+        if !self.adding_game {
+            return;
+        }
+
+        let mut save = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("add_game_modal")).show(ctx, |ui| {
+            ui.set_min_width(500.0);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+            ui.label(RichText::new(tr("addgame.title")).size(17.0).strong());
+            ui.add_space(4.0);
+            ui.label(RichText::new(tr("addgame.name_label")).strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.draft_game_name)
+                    .desired_width(360.0)
+                    .hint_text("Resident Evil Requiem"),
+            );
+            ui.add_space(2.0);
+            ui.label(RichText::new(tr("addgame.path_label")).strong());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft_game_path)
+                        .desired_width(300.0)
+                        .hint_text("C:/Users/you/AppData/Roaming/GSE Saves/3764200/remote"),
+                );
+                if ui.button(tr("common.browse")).clicked()
+                    && let Some(path) = browse_folder(&self.draft_game_path)
+                {
+                    self.draft_game_path = path;
+                }
+            });
+            rtl_label(
+                ui,
+                RichText::new(tr("addgame.hint"))
+                    .size(10.5)
+                    .color(colors().text_weak),
+            );
+            if let Some(err) = &self.add_game_error {
+                rtl_label(ui, RichText::new(err).size(11.5).color(C_RED));
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ready = !self.draft_game_name.trim().is_empty()
+                    && !self.draft_game_path.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(RichText::new(tr("common.save")).strong())
+                            .fill(colors().accent)
+                            .min_size(Vec2::new(80.0, 26.0)),
+                    )
+                    .clicked()
+                {
+                    save = true;
+                }
+                if ui.button(tr("common.cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if save {
+            let name = self.draft_game_name.trim().to_string();
+            let path = normalize(&self.draft_game_path);
+            if !std::path::Path::new(&path).exists() {
+                self.add_game_error = Some(trf("addgame.path_missing", &[("path", &path)]));
+            } else {
+                self.config.set_custom_game_path(&name, &path);
+                match self.config.save() {
+                    Ok(()) => {
+                        self.adding_game = false;
+                        self.status_line = trf("addgame.added", &[("name", &name)]);
+                        // Targeted rescan — the new game appears in the
+                        // list within seconds, no full manifest pass.
+                        self.start_rescan(ctx, vec![name]);
+                    }
+                    Err(e) => self.add_game_error = Some(e),
+                }
+            }
+        } else if cancel {
+            self.adding_game = false;
+        }
+    }
+
     // ---------- top header ----------
     fn header(&self, ui: &mut egui::Ui) {
         egui::Panel::top("header")
@@ -2914,11 +3017,31 @@ impl CheckpointApp {
                     .inner_margin(Margin::symmetric(10, 8)),
             )
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(trf("list.title", &[("count", &visible_count)]))
-                        .size(15.0)
-                        .strong(),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(trf("list.title", &[("count", &visible_count)]))
+                            .size(15.0)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Manual add — repacks with emulator-redirected
+                        // saves and manifest-less games can't be found
+                        // by the scan, the user points at them directly.
+                        if ui
+                            .add_enabled(
+                                !self.busy(),
+                                egui::Button::new(RichText::new(tr("addgame.button")).size(11.0)),
+                            )
+                            .on_hover_text(tr("addgame.button_hint"))
+                            .clicked()
+                        {
+                            self.adding_game = true;
+                            self.draft_game_name.clear();
+                            self.draft_game_path.clear();
+                            self.add_game_error = None;
+                        }
+                    });
+                });
                 // Bulk selection by backup status; applies to the games
                 // visible in the current mode.
                 ui.horizontal_wrapped(|ui| {
@@ -4843,5 +4966,6 @@ impl eframe::App for CheckpointApp {
         self.delete_confirm_window(ui.ctx());
         self.config_backup_warn_window(ui.ctx());
         self.custom_path_window(ui.ctx());
+        self.add_game_window(ui.ctx());
     }
 }
