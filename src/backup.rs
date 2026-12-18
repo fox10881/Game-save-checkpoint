@@ -924,6 +924,105 @@ mod tests {
         assert_eq!(effective.len(), 1);
     }
 
+    /// The user's exact scenario: a full followed by chained diffs,
+    /// then EVERY local file wiped — restoring the diff must reassemble
+    /// all files from their physical snapshot folders, not just the
+    /// diff's own contents.
+    #[test]
+    fn restore_diff_reassembles_full_chain_from_empty_local() {
+        let base = std::env::temp_dir().join("gsc-tests").join("chainrestore");
+        let _ = std::fs::remove_dir_all(&base);
+        let saves = base.join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let fa = saves.join("a.sav");
+        let fb = saves.join("b.sav");
+        std::fs::write(&fa, b"alpha-v1").unwrap();
+        std::fs::write(&fb, b"beta-v1").unwrap();
+        let layout = BackupLayout::new(base.join("backup"));
+        let game = "ChainGame";
+
+        // v1: full backup of both files.
+        let scan = scan_marked(game, &[(&fa, ScanChange::New), (&fb, ScanChange::New)]);
+        layout.back_up_game(&scan, 5);
+
+        // v2: only b changes -> diff.
+        std::fs::write(&fb, b"beta-v2").unwrap();
+        let scan = scan_marked(game, &[(&fa, ScanChange::Same), (&fb, ScanChange::Different)]);
+        layout.back_up_game(&scan, 5);
+
+        let mapping = layout.load_mapping(game).unwrap();
+        let diff_name = mapping.backups[0].children[0].name.clone();
+
+        // Wipe EVERYTHING local, then restore the diff.
+        std::fs::remove_file(&fa).unwrap();
+        std::fs::remove_file(&fb).unwrap();
+        let report = layout.restore_game_version(game, Some(&diff_name));
+
+        assert_eq!(report.errors, Vec::<String>::new(), "clean restore: {:?}", report.errors);
+        assert_eq!(report.files_restored, 2, "both files come back");
+        // a.sav is the full's copy (v1 bytes), b.sav the diff's (v2).
+        assert_eq!(std::fs::read(&fa).unwrap(), b"alpha-v1");
+        assert_eq!(std::fs::read(&fb).unwrap(), b"beta-v2");
+    }
+
+    /// Tombstones must hold at restore: a file deleted in the target
+    /// diff does NOT come back, even though the full still archives it.
+    #[test]
+    fn restore_diff_respects_tombstones() {
+        let base = std::env::temp_dir().join("gsc-tests").join("tombrestore");
+        let _ = std::fs::remove_dir_all(&base);
+        let saves = base.join("saves");
+        let files = write_saves(&saves, &["a.sav", "b.sav"]);
+        let layout = BackupLayout::new(base.join("backup"));
+        let game = "TombRestoreGame";
+
+        let scan = scan_marked(game, &[(&files[0], ScanChange::New), (&files[1], ScanChange::New)]);
+        layout.back_up_game(&scan, 5);
+
+        // Delete b locally -> tombstone diff.
+        std::fs::remove_file(&files[1]).unwrap();
+        let scan = scan_marked(game, &[(&files[0], ScanChange::Same)]);
+        layout.back_up_game(&scan, 5);
+
+        let mapping = layout.load_mapping(game).unwrap();
+        let diff_name = mapping.backups[0].children[0].name.clone();
+
+        // Restore the diff from empty local: a returns, b stays absent.
+        std::fs::remove_file(&files[0]).unwrap();
+        let report = layout.restore_game_version(game, Some(&diff_name));
+        assert_eq!(report.files_restored, 1);
+        assert!(files[0].is_file());
+        assert!(!files[1].exists(), "tombstoned file must not be restored");
+    }
+
+    /// `None` target = newest snapshot — which after chained backups
+    /// IS the diff; the default restore path must resolve it.
+    #[test]
+    fn restore_default_target_is_newest_diff() {
+        let base = std::env::temp_dir().join("gsc-tests").join("newestdiff");
+        let _ = std::fs::remove_dir_all(&base);
+        let saves = base.join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let fa = saves.join("a.sav");
+        std::fs::write(&fa, b"v1").unwrap();
+        let fb = saves.join("b.sav");
+        std::fs::write(&fb, b"v1").unwrap();
+        let layout = BackupLayout::new(base.join("backup"));
+        let game = "NewestGame";
+
+        let scan = scan_marked(game, &[(&fa, ScanChange::New), (&fb, ScanChange::New)]);
+        layout.back_up_game(&scan, 5);
+        std::fs::write(&fb, b"v2").unwrap();
+        let scan = scan_marked(game, &[(&fa, ScanChange::Same), (&fb, ScanChange::Different)]);
+        layout.back_up_game(&scan, 5);
+
+        std::fs::remove_file(&fa).unwrap();
+        std::fs::remove_file(&fb).unwrap();
+        let report = layout.restore_game_version(game, None);
+        assert_eq!(report.files_restored, 2, "newest (a diff) restores fully");
+        assert_eq!(std::fs::read(&fb).unwrap(), b"v2");
+    }
+
     #[test]
     fn restore_puts_files_back_at_original_paths() {
         let base = std::env::temp_dir().join("gsc-tests").join("restore");
