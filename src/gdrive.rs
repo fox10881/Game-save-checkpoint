@@ -415,12 +415,18 @@ impl Tree {
     }
 }
 
-/// Authenticated Drive client. Each worker builds its own and refreshes
-/// independently.
+/// Authenticated Drive client. Cloneable — parallel upload workers each
+/// hold a copy and refresh tokens independently (they share the same
+/// refresh token, so any worker's refresh is valid for all). The agent
+/// is a connection pool: TLS handshakes to Google cost hundreds of
+/// milliseconds each, and reusing connections is the difference between
+/// trickle and throughput on small files.
+#[derive(Clone)]
 pub struct GDrive {
     client_id: String,
     client_secret: String,
     tokens: Tokens,
+    agent: ureq::Agent,
 }
 
 /// Summary of one mirror-upload run, for the status line.
@@ -449,6 +455,7 @@ impl GDrive {
             client_id: client_id.trim().to_string(),
             client_secret: client_secret.trim().to_string(),
             tokens,
+            agent: ureq::AgentBuilder::new().build(),
         })
     }
 
@@ -463,7 +470,7 @@ impl GDrive {
             enc(&self.client_secret),
             enc(&self.tokens.refresh_token),
         );
-        let resp = ureq::post(TOKEN_URL)
+        let resp = self.agent.post(TOKEN_URL)
             .set("Content-Type", "application/x-www-form-urlencoded")
             .timeout(std::time::Duration::from_secs(30))
             .send_string(&form)
@@ -490,7 +497,7 @@ impl GDrive {
     fn get_json(&mut self, url: &str) -> Result<serde_json::Value, String> {
         for attempt in 0..2 {
             let token = self.access_token()?;
-            let result = ureq::get(url)
+            let result = self.agent.get(url)
                 .set("Authorization", &format!("Bearer {token}"))
                 .timeout(std::time::Duration::from_secs(30))
                 .call();
@@ -559,7 +566,7 @@ impl GDrive {
             "mimeType": FOLDER_MIME,
             "parents": [parent],
         });
-        let resp = ureq::post(&format!("{API}/files"))
+        let resp = self.agent.post(&format!("{API}/files"))
             .set("Authorization", &format!("Bearer {token}"))
             .timeout(std::time::Duration::from_secs(30))
             .send_json(body)
@@ -630,7 +637,7 @@ impl GDrive {
         bytes: &[u8],
     ) -> Result<String, String> {
         let token = self.access_token()?;
-        let resp = ureq::request(method, session_url)
+        let resp = self.agent.request(method, session_url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Content-Type", "application/json; charset=UTF-8")
             .set("X-Upload-Content-Type", "application/octet-stream")
@@ -647,7 +654,7 @@ impl GDrive {
         // mid-file is the common failure on big saves.
         for attempt in 0..2 {
             let token = self.access_token()?;
-            let put = ureq::put(&session)
+            let put = self.agent.put(&session)
                 .set("Authorization", &format!("Bearer {token}"))
                 .set("Content-Type", "application/octet-stream")
                 .timeout(std::time::Duration::from_secs(600))
@@ -697,7 +704,7 @@ impl GDrive {
             enc(to_parent),
             enc(from_parent),
         );
-        ureq::request("PATCH", &url)
+        self.agent.request("PATCH", &url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Content-Type", "application/json")
             .timeout(std::time::Duration::from_secs(30))
@@ -709,7 +716,7 @@ impl GDrive {
     /// Permanently delete a file or folder (folder contents go with it).
     fn delete_entry(&mut self, id: &str) -> Result<(), String> {
         let token = self.access_token()?;
-        ureq::delete(&format!("{API}/files/{id}"))
+        self.agent.delete(&format!("{API}/files/{id}"))
             .set("Authorization", &format!("Bearer {token}"))
             .timeout(std::time::Duration::from_secs(30))
             .call()
@@ -781,78 +788,180 @@ impl GDrive {
             }
         }
 
-        let mut stats = SyncStats {
-            uploaded: 0,
-            archived: 0,
-            skipped: 0,
-            bytes: 0,
-        };
-        let mut folder_cache: HashMap<String, String> = HashMap::new();
         let total = local_files.len();
-        let mut done = 0;
-        let started = std::time::Instant::now();
 
+        // Phase 1 — plan. Streaming MD5 decides freshness; file bytes
+        // are NOT held here, workers read them at upload time. Disk is
+        // orders of magnitude faster than this network path, so the
+        // second read costs nothing measurable.
+        struct UploadTask {
+            rel: String,
+            local_path: PathBuf,
+            size: u64,
+            parent_dir: String,
+            remote_id: Option<String>,
+        }
+
+        let mut plan: Vec<UploadTask> = Vec::new();
+        let mut skipped = 0usize;
         for (rel, local_path) in &local_files {
-            done += 1;
             let remote = remote_files.get(rel);
-            let bytes = std::fs::read(local_path).map_err(|e| format!("{rel}: {e}"))?;
-            let size = bytes.len() as u64;
-
-            // MD5 decides freshness; computing it from the bytes
-            // already in memory avoids a second disk read.
-            let up_to_date = remote.is_some_and(|e| {
-                e.size == size && e.md5 == hex_lower(&md5::Md5::digest(&bytes))
-            });
+            let size = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+            let md5_hex = Self::local_md5(local_path);
+            let up_to_date = match (remote, &md5_hex) {
+                (Some(e), Some(h)) => e.size == size && e.md5 == *h,
+                _ => false,
+            };
             if up_to_date {
-                stats.skipped += 1;
+                skipped += 1;
                 continue;
             }
-            progress(Progress {
-                done,
-                total,
-                speed: fmt_speed(stats.bytes, started.elapsed().as_secs_f64()),
+            plan.push(UploadTask {
+                rel: rel.clone(),
+                local_path: local_path.clone(),
+                size,
+                parent_dir: rel
+                    .rfind('/')
+                    .map(|pos| rel[..pos].to_string())
+                    .unwrap_or_default(),
+                remote_id: remote.map(|e| e.id.clone()),
             });
+        }
 
-            // Parent folder chain inside the backup root, created
-            // lazily and cached — most files share their parents.
-            let parent = if let Some(pos) = rel.rfind('/') {
-                let dir = &rel[..pos];
-                match folder_cache.get(dir) {
-                    Some(id) => id.clone(),
+        // Phase 2 — folders before files, sequentially. Sorted paths
+        // put every parent before its children, and folder creation is
+        // rare enough that parallelizing it would only risk duplicates.
+        let mut folder_ids: HashMap<String, String> = HashMap::new();
+        let mut dirs: Vec<String> = plan
+            .iter()
+            .map(|t| t.parent_dir.clone())
+            .filter(|d| !d.is_empty())
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        for dir in &dirs {
+            let segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+            let mut base = root_id.clone();
+            let mut prefix = String::new();
+            for seg in segs {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                if let Some(id) = folder_ids.get(&prefix) {
+                    base = id.clone();
+                    continue;
+                }
+                let next = match tree.child_named(&base, seg, true) {
+                    Some(e) => e.id.clone(),
                     None => {
-                        let segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-                        let mut base = root_id.clone();
-                        for (i, seg) in segs.iter().enumerate() {
-                            let next = match tree.child_named(&base, seg, true) {
-                                Some(e) => e.id.clone(),
-                                None => {
-                                    let e = self.create_folder(seg, &base)?;
-                                    let id = e.id.clone();
-                                    tree.insert(e);
-                                    id
-                                }
+                        let e = self.create_folder(seg, &base)?;
+                        let id = e.id.clone();
+                        tree.insert(e);
+                        id
+                    }
+                };
+                folder_ids.insert(prefix.clone(), next.clone());
+                base = next;
+            }
+        }
+
+        // Phase 3 — parallel upload. Four workers: enough to hide
+        // per-file latency and open several TCP streams (a single one
+        // rarely fills the uplink), few enough to stay far under
+        // Drive's per-user rate limits. Largest files first so no
+        // worker is left grinding a big save while the others idle.
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        plan.sort_by(|a, b| b.size.cmp(&a.size));
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(plan)));
+        let up_done = Arc::new(AtomicUsize::new(0));
+        let up_bytes = Arc::new(AtomicU64::new(0));
+        let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let started = std::time::Instant::now();
+
+        let worker_count = 4.min(queue.lock().unwrap().len());
+        let mut handles = Vec::new();
+        for _ in 0..worker_count {
+            let queue = Arc::clone(&queue);
+            let up_done = Arc::clone(&up_done);
+            let up_bytes = Arc::clone(&up_bytes);
+            let first_err = Arc::clone(&first_err);
+            let folder_ids = folder_ids.clone();
+            let root_id = root_id.clone();
+            let mut client = self.clone();
+            handles.push(std::thread::spawn(move || loop {
+                if first_err.lock().unwrap().is_some() {
+                    break;
+                }
+                let task = queue.lock().unwrap().pop_front();
+                let Some(task) = task else { break };
+                let result: Result<(), String> = match std::fs::read(&task.local_path) {
+                    Ok(bytes) => match &task.remote_id {
+                        Some(id) => client.update_file(id, &bytes),
+                        None => {
+                            let parent = if task.parent_dir.is_empty() {
+                                root_id.as_str()
+                            } else {
+                                folder_ids
+                                    .get(&task.parent_dir)
+                                    .map(|s| s.as_str())
+                                    .unwrap_or(&root_id)
                             };
-                            base = next;
-                            // Cache intermediate paths too.
-                            folder_cache.insert(segs[..=i].join("/"), base.clone());
+                            let name = task.rel.rsplit('/').next().unwrap_or(&task.rel);
+                            client.create_file(name, parent, &bytes).map(|_| ())
                         }
-                        folder_cache.insert(dir.to_string(), base.clone());
-                        base
+                    },
+                    Err(e) => Err(format!("{}: {e}", task.rel)),
+                };
+                match result {
+                    Ok(()) => {
+                        up_done.fetch_add(1, Ordering::Relaxed);
+                        up_bytes.fetch_add(task.size, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        let mut guard = first_err.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
                     }
                 }
-            } else {
-                root_id.clone()
-            };
-
-            match remote {
-                Some(e) => self.update_file(&e.id, &bytes)?,
-                None => {
-                    self.create_file(rel.rsplit('/').next().unwrap_or(rel), &parent, &bytes)?;
-                }
-            }
-            stats.uploaded += 1;
-            stats.bytes += size;
+            }));
         }
+
+        // Report from the sync thread while workers grind — polling
+        // atomics keeps the callback single-threaded.
+        while handles.iter().any(|h| !h.is_finished()) {
+            progress(Progress {
+                done: skipped + up_done.load(Ordering::Relaxed),
+                total,
+                speed: fmt_speed(up_bytes.load(Ordering::Relaxed), started.elapsed().as_secs_f64()),
+            });
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        if let Some(e) = first_err.lock().unwrap().clone() {
+            return Err(e);
+        }
+
+        let mut stats = SyncStats {
+            uploaded: up_done.load(Ordering::Relaxed),
+            archived: 0,
+            skipped,
+            bytes: up_bytes.load(Ordering::Relaxed),
+        };
+
+        log::info!(
+            "upload phase done: {} uploaded, {} up-to-date, {} bytes in {:.1}s",
+            stats.uploaded,
+            stats.skipped,
+            stats.bytes,
+            started.elapsed().as_secs_f64()
+        );
 
         // Remote extras: mirror semantics would delete them — archive
         // them instead, preserving their relative paths.
@@ -880,7 +989,7 @@ impl GDrive {
                 let dest_parent = if let Some(pos) = rel.rfind('/') {
                     let dir = &rel[..pos];
                     let cache_key = format!("@archive/{dir}");
-                    match folder_cache.get(&cache_key) {
+                    match folder_ids.get(&cache_key) {
                         Some(id) => id.clone(),
                         None => {
                             let segs: Vec<&str> =
@@ -898,7 +1007,7 @@ impl GDrive {
                                 };
                                 base = next;
                             }
-                            folder_cache.insert(cache_key, base.clone());
+                            folder_ids.insert(cache_key, base.clone());
                             base
                         }
                     }
@@ -970,7 +1079,7 @@ impl GDrive {
                 std::fs::create_dir_all(dir).map_err(|e2| e2.to_string())?;
             }
             let token = self.access_token()?;
-            let resp = ureq::get(&format!("{API}/files/{}?alt=media", e.id))
+            let resp = self.agent.get(&format!("{API}/files/{}?alt=media", e.id))
                 .set("Authorization", &format!("Bearer {token}"))
                 .timeout(std::time::Duration::from_secs(600))
                 .call()
