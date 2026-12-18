@@ -3,3 +3,4 @@
 /backups
 config.yaml
 /debug*.log
+gdrive-credentials.txt

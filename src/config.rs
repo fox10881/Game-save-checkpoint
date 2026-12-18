@@ -20,6 +20,13 @@ use serde_yaml::Value;
 
 use crate::paths::CommonPath;
 
+/// OAuth client credentials baked in at build time (see `build.rs`).
+/// Empty strings in source builds — the gitignored credentials file
+/// never enters the repository.
+mod build_credentials {
+    include!(concat!(env!("OUT_DIR"), "/gdrive_credentials.rs"));
+}
+
 /// Ludusavi's `Config` — partial typing, full preservation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -353,6 +360,16 @@ impl Config {
         }
         if self.apps.rclone.path.trim().is_empty() {
             self.apps.rclone.path = App::default().path;
+        }
+        // Fresh installs fall back to the OAuth client baked into the
+        // binary, so cloud sign-in is zero-config. Only when BOTH
+        // fields are empty — a half-customized pair is respected as-is
+        // rather than silently mixed with the built-in client.
+        if self.gdrive.client_id.trim().is_empty()
+            && self.gdrive.client_secret.trim().is_empty()
+        {
+            self.gdrive.client_id = build_credentials::DEFAULT_CLIENT_ID.to_string();
+            self.gdrive.client_secret = build_credentials::DEFAULT_CLIENT_SECRET.to_string();
         }
     }
 
