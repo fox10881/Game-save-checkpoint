@@ -789,33 +789,30 @@ impl GDrive {
         }
 
         let total = local_files.len();
+        progress(Progress {
+            done: 0,
+            total,
+            speed: "…".to_string(),
+        });
 
-        // Phase 1 — plan. Streaming MD5 decides freshness; file bytes
-        // are NOT held here, workers read them at upload time. Disk is
-        // orders of magnitude faster than this network path, so the
-        // second read costs nothing measurable.
+        // Phase 1 — plan. NO hashing here: hashing every file up front
+        // meant minutes of silent disk grinding before the first byte
+        // moved. Workers hash instead — in parallel, overlapped with
+        // uploads, so progress starts within seconds.
         struct UploadTask {
             rel: String,
             local_path: PathBuf,
             size: u64,
             parent_dir: String,
             remote_id: Option<String>,
+            remote_md5: String,
+            remote_size: u64,
         }
 
         let mut plan: Vec<UploadTask> = Vec::new();
-        let mut skipped = 0usize;
         for (rel, local_path) in &local_files {
             let remote = remote_files.get(rel);
             let size = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
-            let md5_hex = Self::local_md5(local_path);
-            let up_to_date = match (remote, &md5_hex) {
-                (Some(e), Some(h)) => e.size == size && e.md5 == *h,
-                _ => false,
-            };
-            if up_to_date {
-                skipped += 1;
-                continue;
-            }
             plan.push(UploadTask {
                 rel: rel.clone(),
                 local_path: local_path.clone(),
@@ -825,6 +822,8 @@ impl GDrive {
                     .map(|pos| rel[..pos].to_string())
                     .unwrap_or_default(),
                 remote_id: remote.map(|e| e.id.clone()),
+                remote_md5: remote.map(|e| e.md5.clone()).unwrap_or_default(),
+                remote_size: remote.map(|e| e.size).unwrap_or(0),
             });
         }
 
@@ -877,6 +876,7 @@ impl GDrive {
         plan.sort_by(|a, b| b.size.cmp(&a.size));
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(plan)));
         let up_done = Arc::new(AtomicUsize::new(0));
+        let skip_done = Arc::new(AtomicUsize::new(0));
         let up_bytes = Arc::new(AtomicU64::new(0));
         let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let started = std::time::Instant::now();
@@ -886,6 +886,7 @@ impl GDrive {
         for _ in 0..worker_count {
             let queue = Arc::clone(&queue);
             let up_done = Arc::clone(&up_done);
+            let skip_done = Arc::clone(&skip_done);
             let up_bytes = Arc::clone(&up_bytes);
             let first_err = Arc::clone(&first_err);
             let folder_ids = folder_ids.clone();
@@ -897,28 +898,42 @@ impl GDrive {
                 }
                 let task = queue.lock().unwrap().pop_front();
                 let Some(task) = task else { break };
-                let result: Result<(), String> = match std::fs::read(&task.local_path) {
-                    Ok(bytes) => match &task.remote_id {
-                        Some(id) => client.update_file(id, &bytes),
-                        None => {
-                            let parent = if task.parent_dir.is_empty() {
-                                root_id.as_str()
-                            } else {
-                                folder_ids
-                                    .get(&task.parent_dir)
-                                    .map(|s| s.as_str())
-                                    .unwrap_or(&root_id)
-                            };
-                            let name = task.rel.rsplit('/').next().unwrap_or(&task.rel);
-                            client.create_file(name, parent, &bytes).map(|_| ())
+                // Hash from the bytes already read for upload — one
+                // disk pass total, and hashing spreads across workers.
+                let result: Result<bool, String> = match std::fs::read(&task.local_path) {
+                    Ok(bytes) => {
+                        let fresh = task.remote_id.is_some()
+                            && task.remote_size == bytes.len() as u64
+                            && task.remote_md5 == hex_lower(&md5::Md5::digest(&bytes));
+                        if fresh {
+                            Ok(false)
+                        } else {
+                            match &task.remote_id {
+                                Some(id) => client.update_file(id, &bytes).map(|_| true),
+                                None => {
+                                    let parent = if task.parent_dir.is_empty() {
+                                        root_id.as_str()
+                                    } else {
+                                        folder_ids
+                                            .get(&task.parent_dir)
+                                            .map(|s| s.as_str())
+                                            .unwrap_or(&root_id)
+                                    };
+                                    let name = task.rel.rsplit('/').next().unwrap_or(&task.rel);
+                                    client.create_file(name, parent, &bytes).map(|_| true)
+                                }
+                            }
                         }
-                    },
+                    }
                     Err(e) => Err(format!("{}: {e}", task.rel)),
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(true) => {
                         up_done.fetch_add(1, Ordering::Relaxed);
                         up_bytes.fetch_add(task.size, Ordering::Relaxed);
+                    }
+                    Ok(false) => {
+                        skip_done.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(e) => {
                         let mut guard = first_err.lock().unwrap();
@@ -935,7 +950,7 @@ impl GDrive {
         // atomics keeps the callback single-threaded.
         while handles.iter().any(|h| !h.is_finished()) {
             progress(Progress {
-                done: skipped + up_done.load(Ordering::Relaxed),
+                done: skip_done.load(Ordering::Relaxed) + up_done.load(Ordering::Relaxed),
                 total,
                 speed: fmt_speed(up_bytes.load(Ordering::Relaxed), started.elapsed().as_secs_f64()),
             });
@@ -951,7 +966,7 @@ impl GDrive {
         let mut stats = SyncStats {
             uploaded: up_done.load(Ordering::Relaxed),
             archived: 0,
-            skipped,
+            skipped: skip_done.load(Ordering::Relaxed),
             bytes: up_bytes.load(Ordering::Relaxed),
         };
 
