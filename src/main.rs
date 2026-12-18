@@ -45,8 +45,8 @@ fn trim_working_set() {}
 
 mod backup;
 mod cache;
-mod cloud;
 mod config;
+mod gdrive;
 mod i18n;
 mod icons;
 mod manifest;
@@ -427,8 +427,12 @@ enum Msg {
     BackupFinished,
     RestoreDone(backup::RestoreReport),
     RestoreFinished,
-    /// Worker-thread result of an rclone cloud sync.
-    CloudSyncDone(Result<(), String>),
+    /// Worker-thread result of a cloud upload sync: stats summary or error.
+    CloudSyncDone(Result<(usize, usize, u64), String>),
+    /// Worker-thread result of a cloud download (recovery) run.
+    CloudDownloadDone(Result<usize, String>),
+    /// Worker-thread result of the browser sign-in flow (account email).
+    CloudSignInDone(Result<String, String>),
     ManifestUpdateDone {
         checked: chrono::DateTime<chrono::Utc>,
         updated: Option<chrono::DateTime<chrono::Utc>>,
@@ -534,14 +538,18 @@ struct CheckpointApp {
     auto_sync_pending: bool,
     /// Settings toggle for game images (`showGameIcons`).
     draft_show_icons: bool,
-    /// A cloud sync (rclone) is running on a worker thread.
+    /// A cloud operation (upload sync or recovery download) is running
+    /// on a worker thread.
     cloud_syncing: bool,
-    /// Settings drafts for the cloud-sync section (`cloud.*`,
-    /// `apps.rclone.*`).
-    draft_remote_name: String,
+    /// Signed-in Google account (from the token file) — `None` when
+    /// signed out. Drives button state without any network calls.
+    cloud_email: Option<String>,
+    /// The browser sign-in flow is waiting for Google on a worker.
+    cloud_signing_in: bool,
+    /// Settings drafts for the cloud-sync section.
     draft_cloud_path: String,
-    draft_rclone_path: String,
-    draft_rclone_args: String,
+    draft_client_id: String,
+    draft_client_secret: String,
     /// Ready card images (Steam header or exe icon) keyed by game name.
     image_cache: HashMap<String, egui::TextureHandle>,
     /// Fetches currently running on the image worker thread.
@@ -661,10 +669,11 @@ impl CheckpointApp {
             auto_sync_pending: false,
             draft_show_icons: false,
             cloud_syncing: false,
-            draft_remote_name: String::new(),
+            cloud_email: gdrive::saved_tokens().map(|t| t.email),
+            cloud_signing_in: false,
             draft_cloud_path: String::new(),
-            draft_rclone_path: String::new(),
-            draft_rclone_args: String::new(),
+            draft_client_id: String::new(),
+            draft_client_secret: String::new(),
             image_cache: HashMap::new(),
             image_pending: HashSet::new(),
             image_failed: HashSet::new(),
@@ -683,6 +692,7 @@ impl CheckpointApp {
             || self.restoring
             || self.manifest_updating
             || self.cloud_syncing
+            || self.cloud_signing_in
     }
 
     fn selected_row(&self) -> Option<&GameRow> {
@@ -935,17 +945,29 @@ impl CheckpointApp {
         });
     }
 
-    /// Upload the backup directory to the configured rclone remote on a
-    /// worker thread (same invocation Ludusavi uses after a backup).
+    /// Build the Drive client or report why cloud work can't start.
+    fn gdrive_client(&self) -> Result<gdrive::GDrive, String> {
+        if !self.config.gdrive.is_configured() {
+            return Err(tr("cloud.no_client").to_string());
+        }
+        let client = gdrive::GDrive::load(
+            &self.config.gdrive.client_id,
+            &self.config.gdrive.client_secret,
+        );
+        client.ok_or_else(|| tr("cloud.no_remote").to_string())
+    }
+
+    /// Upload the backup directory to Google Drive on a worker thread —
+    /// mirror semantics with the archive safety net, same as the old
+    /// rclone invocation Ludusavi uses after a backup.
     fn start_cloud_sync(&mut self, ctx: &egui::Context) {
         if self.cloud_syncing {
             return;
         }
-        // Validate first so misconfiguration reports immediately.
-        let rclone = match cloud::Rclone::from_config(&self.config) {
-            Ok(r) => r,
-            Err(_) => {
-                self.status_line = tr("cloud.no_remote");
+        let mut drive = match self.gdrive_client() {
+            Ok(d) => d,
+            Err(e) => {
+                self.status_line = e;
                 return;
             }
         };
@@ -966,10 +988,107 @@ impl CheckpointApp {
             log::info!("cloud sync started: {}", cloud_path);
             let _ = tx.send(Msg::Status(tr("cloud.syncing")));
             ctx.request_repaint();
-            let result = rclone.sync_upload(&backup_dir, &cloud_path);
+            let tx2 = tx.clone();
+            let ctx2 = ctx.clone();
+            let mut progress = move |s: String| {
+                let _ = tx2.send(Msg::Status(s));
+                ctx2.request_repaint();
+            };
+            let result = drive
+                .mirror_upload(&backup_dir, &cloud_path, &mut progress)
+                .map(|s| (s.uploaded, s.archived, s.bytes));
             let _ = tx.send(Msg::CloudSyncDone(result));
             ctx.request_repaint();
         });
+    }
+
+    /// Download the entire cloud backup tree into the local backup
+    /// directory — additive only, nothing local is ever deleted. This
+    /// is the recovery path after a format/new machine: sign in, pull
+    /// everything back, restore games as usual.
+    fn start_cloud_download(&mut self, ctx: &egui::Context) {
+        if self.cloud_syncing {
+            return;
+        }
+        let mut drive = match self.gdrive_client() {
+            Ok(d) => d,
+            Err(e) => {
+                self.status_line = e;
+                return;
+            }
+        };
+        if self.config.cloud.path.trim().is_empty() {
+            self.status_line = tr("cloud.no_remote");
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+        self.rx = Some(rx);
+        self.cloud_syncing = true;
+
+        let ctx = ctx.clone();
+        let backup_dir = self.backup_dir.clone();
+        let cloud_path = self.config.cloud.path.clone();
+
+        std::thread::spawn(move || {
+            log::info!("cloud download started: {}", cloud_path);
+            let _ = tx.send(Msg::Status(tr("cloud.downloading")));
+            ctx.request_repaint();
+            let tx2 = tx.clone();
+            let ctx2 = ctx.clone();
+            let mut progress = move |s: String| {
+                let _ = tx2.send(Msg::Status(s));
+                ctx2.request_repaint();
+            };
+            let result = drive.download_all(&cloud_path, &backup_dir, &mut progress);
+            let _ = tx.send(Msg::CloudDownloadDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Browser sign-in with the draft client credentials: saves them
+    /// first so the flow and every later launch use the same pair,
+    /// then runs the loopback OAuth dance on a worker thread.
+    fn start_cloud_sign_in(&mut self, ctx: &egui::Context) {
+        if self.cloud_signing_in {
+            return;
+        }
+        let client_id = self.draft_client_id.trim().to_string();
+        let client_secret = self.draft_client_secret.trim().to_string();
+        if client_id.is_empty() || client_secret.is_empty() {
+            self.settings_error = Some(tr("cloud.no_client").to_string());
+            return;
+        }
+        // Persist the credentials before opening the browser — the
+        // token file alone is useless without them.
+        self.config.gdrive.client_id = client_id.clone();
+        self.config.gdrive.client_secret = client_secret.clone();
+        if let Err(e) = self.config.save() {
+            self.settings_error = Some(e);
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+        self.rx = Some(rx);
+        self.cloud_signing_in = true;
+        self.settings_error = None;
+
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            log::info!("google sign-in flow started");
+            let _ = tx.send(Msg::Status(tr("cloud.signing_in")));
+            ctx.request_repaint();
+            let result = gdrive::sign_in(&client_id, &client_secret).map(|t| t.email);
+            let _ = tx.send(Msg::CloudSignInDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Drop the stored Google tokens — the next sync asks for sign-in.
+    fn cloud_sign_out(&mut self) {
+        gdrive::sign_out();
+        self.cloud_email = None;
+        self.status_line = tr("cloud.signed_out");
     }
 
     /// Download/revalidate the primary manifest on a worker thread,
@@ -1056,6 +1175,9 @@ impl CheckpointApp {
         // Same deferral discipline as the rescan: starting the sync
         // inside the loop would overwrite `self.rx` while it's borrowed.
         let mut start_auto_sync = false;
+        // A cloud download that pulled files down triggers a full scan
+        // so restore mode sees the recovered backups.
+        let mut post_download_rescan = false;
         loop {
             let msg = match rx.try_recv() {
                 Ok(msg) => msg,
@@ -1071,6 +1193,8 @@ impl CheckpointApp {
                         self.backing_up = false;
                         self.restoring = false;
                         self.manifest_updating = false;
+                        self.cloud_syncing = false;
+                        self.cloud_signing_in = false;
                         self.status_line = tr("scan.worker_died");
                     }
                     done = true;
@@ -1227,7 +1351,8 @@ impl CheckpointApp {
                     // guaranteed and the pending flag can't strand.
                     if self.config.cloud.synchronize
                         && !post_backup_rescan.is_empty()
-                        && self.config.cloud_remote_id().is_some()
+                        && self.cloud_email.is_some()
+                        && self.config.gdrive.is_configured()
                         && !self.config.cloud.path.trim().is_empty()
                         && !self.cloud_syncing
                     {
@@ -1341,15 +1466,63 @@ impl CheckpointApp {
                     self.cloud_syncing = false;
                     done = true;
                     self.status_line = match result {
-                        Ok(()) => {
-                            log::info!("cloud sync finished");
-                            tr("cloud.sync_done")
+                        Ok((uploaded, archived, bytes)) => {
+                            log::info!(
+                                "cloud sync finished: {} uploaded, {} archived, {} bytes",
+                                uploaded,
+                                archived,
+                                bytes
+                            );
+                            trf(
+                                "cloud.sync_done",
+                                &[
+                                    ("uploaded", &uploaded),
+                                    ("archived", &archived),
+                                    ("mb", &(bytes / 1_048_576)),
+                                ],
+                            )
                         }
                         Err(e) => {
                             log::error!("cloud sync failed: {e}");
                             trf("cloud.sync_failed", &[("err", &e)])
                         }
                     };
+                }
+                Msg::CloudDownloadDone(result) => {
+                    self.cloud_syncing = false;
+                    done = true;
+                    match result {
+                        Ok(count) => {
+                            log::info!("cloud download finished: {} files", count);
+                            self.status_line =
+                                trf("cloud.download_done", &[("count", &count)]);
+                            // Repopulate restore mode with what came down.
+                            if count > 0 {
+                                post_download_rescan = true;
+                            }
+                        }
+                        Err(e) => {
+                            log::error!("cloud download failed: {e}");
+                            self.status_line = trf("cloud.download_failed", &[("err", &e)]);
+                        }
+                    }
+                }
+                Msg::CloudSignInDone(result) => {
+                    self.cloud_signing_in = false;
+                    done = true;
+                    match result {
+                        Ok(email) => {
+                            log::info!("google sign-in succeeded: {}", email);
+                            self.cloud_email = Some(email.clone());
+                            self.status_line =
+                                trf("cloud.signin_done", &[("email", &email)]);
+                        }
+                        Err(e) => {
+                            log::error!("google sign-in failed: {e}");
+                            self.status_line = trf("cloud.signin_failed", &[("err", &e)]);
+                            self.settings_error = Some(e);
+                        }
+                    }
                 }
             }
         }
@@ -1368,6 +1541,10 @@ impl CheckpointApp {
         if start_auto_sync {
             log::info!("backup finished — auto-sync to cloud starting");
             self.start_cloud_sync(ctx);
+        }
+        if post_download_rescan {
+            log::info!("cloud download finished — rescanning for restore view");
+            self.start_scan(ctx);
         }
     }
 
@@ -1414,10 +1591,12 @@ impl CheckpointApp {
         self.draft_show_icons = self.config.show_game_icons;
         self.draft_tray_on_close = self.config.tray_on_close;
         self.draft_auto_sync = self.config.cloud.synchronize;
-        self.draft_remote_name = self.config.cloud_remote_id().unwrap_or_default();
         self.draft_cloud_path = self.config.cloud.path.clone();
-        self.draft_rclone_path = self.config.apps.rclone.path.clone();
-        self.draft_rclone_args = self.config.apps.rclone.arguments.clone();
+        self.draft_client_id = self.config.gdrive.client_id.clone();
+        self.draft_client_secret = self.config.gdrive.client_secret.clone();
+        // Re-check the token file — another run or sign-out may have
+        // changed it since startup.
+        self.cloud_email = gdrive::saved_tokens().map(|t| t.email);
         self.settings_error = None;
         // Re-read shared cache.yaml so timestamps reflect updates made
         // by Ludusavi itself since the app started.
@@ -1437,13 +1616,9 @@ impl CheckpointApp {
         self.config.show_game_icons = self.draft_show_icons;
         self.config.tray_on_close = self.draft_tray_on_close;
         self.config.cloud.synchronize = self.draft_auto_sync;
-        // Cloud block: renaming to the same id preserves whatever
-        // Remote variant Ludusavi configured (credentials included);
-        // a different name writes Remote::Custom.
-        self.config.set_cloud_remote(&self.draft_remote_name);
         self.config.cloud.path = self.draft_cloud_path.trim().to_string();
-        self.config.apps.rclone.path = self.draft_rclone_path.trim().to_string();
-        self.config.apps.rclone.arguments = self.draft_rclone_args.clone();
+        self.config.gdrive.client_id = self.draft_client_id.trim().to_string();
+        self.config.gdrive.client_secret = self.draft_client_secret.trim().to_string();
         // Re-run migration on what was typed: an emptied restore path
         // collapses back to the backup dir (same as a fresh load),
         // instead of staying "" and silently scanning nothing.
@@ -1826,28 +2001,77 @@ impl CheckpointApp {
                     .size(10.5)
                     .color(colors().text_weak),
             );
+            // Account row: green when signed in, weak otherwise.
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("cloud.remote_name")).size(11.5));
+                if let Some(email) = &self.cloud_email {
+                    ui.label(
+                        RichText::new(trf("cloud.signed_in_as", &[("email", email)]))
+                            .size(11.5)
+                            .color(C_GREEN),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(tr("cloud.not_signed_in"))
+                            .size(11.5)
+                            .color(colors().text_weak),
+                    );
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr("cloud.client_id")).size(11.5));
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.draft_remote_name)
-                        .desired_width(160.0),
-                );
-                ui.label(RichText::new(tr("cloud.path")).size(11.5));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.draft_cloud_path)
-                        .desired_width(130.0),
+                    egui::TextEdit::singleline(&mut self.draft_client_id)
+                        .desired_width(250.0),
                 );
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("cloud.rclone_path")).size(11.5));
+                ui.label(RichText::new(tr("cloud.client_secret")).size(11.5));
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.draft_rclone_path)
-                        .desired_width(160.0),
+                    egui::TextEdit::singleline(&mut self.draft_client_secret)
+                        .password(true)
+                        .desired_width(250.0),
                 );
-                ui.label(RichText::new(tr("cloud.args")).size(11.5));
+            });
+            ui.horizontal(|ui| {
+                let can_sign_in = !self.cloud_signing_in
+                    && !self.draft_client_id.trim().is_empty()
+                    && !self.draft_client_secret.trim().is_empty();
+                let label = if self.cloud_signing_in {
+                    tr("cloud.signing_in")
+                } else {
+                    tr("cloud.sign_in")
+                };
+                if ui
+                    .add_enabled(
+                        can_sign_in,
+                        egui::Button::new(RichText::new(label).strong())
+                            .fill(colors().accent)
+                            .min_size(Vec2::new(150.0, 26.0)),
+                    )
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.start_cloud_sign_in(&ctx);
+                }
+                if self.cloud_signing_in {
+                    ui.add(egui::Spinner::new());
+                }
+                if self.cloud_email.is_some()
+                    && ui
+                        .add_enabled(
+                            !self.cloud_signing_in,
+                            egui::Button::new(tr("cloud.sign_out")).min_size(Vec2::new(90.0, 26.0)),
+                        )
+                        .clicked()
+                {
+                    self.cloud_sign_out();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr("cloud.path")).size(11.5));
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.draft_rclone_args)
-                        .desired_width(130.0),
+                    egui::TextEdit::singleline(&mut self.draft_cloud_path)
+                        .desired_width(160.0),
                 );
             });
             ui.horizontal(|ui| {
@@ -2415,7 +2639,8 @@ impl CheckpointApp {
             .find(|g| g.name == name)
             .is_some_and(|g| g.custom_only);
         let backup_bytes = self.delete_backup_bytes;
-        let cloud_configured = self.config.cloud_remote_id().is_some()
+        let cloud_configured = self.config.gdrive.is_configured()
+            && self.cloud_email.is_some()
             && !self.config.cloud.path.trim().is_empty();
 
         let mut confirm = false;
@@ -2669,11 +2894,12 @@ impl CheckpointApp {
             need_rescan = true;
         }
 
-        let cloud_configured = self.config.cloud_remote_id().is_some()
+        let cloud_configured = self.config.gdrive.is_configured()
+            && self.cloud_email.is_some()
             && !self.config.cloud.path.trim().is_empty();
         if cloud && cloud_configured {
-            match cloud::Rclone::from_config(&self.config) {
-                Ok(rclone) => {
+            match self.gdrive_client() {
+                Ok(mut drive) => {
                     let cloud_path = self.config.cloud.path.clone();
                     let folder = crate::backup::escape_folder_name(name);
                     let (tx, rx) = std::sync::mpsc::channel::<Msg>();
@@ -2682,7 +2908,7 @@ impl CheckpointApp {
                     let name2 = name.to_string();
                     std::thread::spawn(move || {
                         log::info!("cloud purge started for {}", name2);
-                        match rclone.purge_remote_game(&cloud_path, &folder) {
+                        match drive.purge_game(&cloud_path, &folder) {
                             Ok(()) => log::info!("cloud purge done for {}", name2),
                             Err(e) => {
                                 log::error!("cloud purge failed for {}: {}", name2, e);
@@ -2993,6 +3219,7 @@ impl CheckpointApp {
         let mut do_restore = false;
         let mut do_settings = false;
         let mut do_sync = false;
+        let mut do_download = false;
 
         egui::Panel::top("toolbar")
             .resizable(false)
@@ -3127,18 +3354,28 @@ impl CheckpointApp {
                         {
                             do_settings = true;
                         }
-                        // Manual rclone upload of the backup dir — runs on
-                        // a worker thread; disabled while anything's busy
-                        // or no remote is configured.
+                        // Manual cloud upload/download of the backup
+                        // dir — worker threads; disabled while busy or
+                        // signed out.
                         if ui
                             .add_enabled(
-                                !self.busy() && self.config.cloud_remote_id().is_some(),
+                                !self.busy() && self.cloud_email.is_some(),
                                 egui::Button::new(tr("cloud.sync_button"))
                                     .min_size(Vec2::new(105.0, 30.0)),
                             )
                             .clicked()
                         {
                             do_sync = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.busy() && self.cloud_email.is_some(),
+                                egui::Button::new(tr("cloud.download_button"))
+                                    .min_size(Vec2::new(105.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            do_download = true;
                         }
                         ui.label(
                             RichText::new(trf(
@@ -3165,6 +3402,9 @@ impl CheckpointApp {
         }
         if do_sync {
             self.start_cloud_sync(&ctx);
+        }
+        if do_download {
+            self.start_cloud_download(&ctx);
         }
         if do_settings {
             self.open_settings();
@@ -4269,6 +4509,8 @@ fn debug_scan() {
             log::info!("[manifest] modified={modified} error={error:?}")
         }
         Msg::CloudSyncDone(r) => log::info!("[cloud] {r:?}"),
+        Msg::CloudDownloadDone(r) => log::info!("[cloud-download] {r:?}"),
+        Msg::CloudSignInDone(r) => log::info!("[cloud-signin] {r:?}"),
     });
 }
 

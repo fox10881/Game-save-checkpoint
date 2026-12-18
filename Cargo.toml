@@ -13,13 +13,14 @@ glob = "0.3.4"
 ico = "0.6.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "ico"] }
 log = "0.4"
+md-5 = "0.11.0"
 mimalloc = "0.1.48"
 pelite = "0.10.0"
 rfd = "0.15"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 serde_yaml = "0.9"
 sha1 = "0.11.0"
-shlex = "1.3.0"
 tray-icon = "0.28.0"
 unicode-bidi = "0.3.18"
 ureq = { version = "2", features = ["json"] }

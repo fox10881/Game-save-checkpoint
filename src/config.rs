@@ -62,9 +62,13 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub verified_saves: HashSet<String>,
     /// `cloud:` — shared with Ludusavi's cloud-sync block (rclone
-    /// remote, target folder, auto-sync flag).
+    /// remote, target folder, auto-sync flag). `cloud.path` doubles as
+    /// the Google Drive backup folder for this app's native sync.
     #[serde(default)]
     pub cloud: Cloud,
+    /// `gdrive:` — this app's native Google Drive OAuth credentials.
+    #[serde(default)]
+    pub gdrive: GDriveConfig,
     /// `apps:` — shared with Ludusavi's external-tool block
     /// (`apps.rclone.path` / `apps.rclone.arguments`).
     #[serde(default)]
@@ -149,6 +153,30 @@ impl Default for Cloud {
             synchronize: true,
             rest: BTreeMap::new(),
         }
+    }
+}
+
+/// This app's own Google Drive block (`gdrive:`) — not a Ludusavi
+/// field; upstream ignores unknown keys on load. Holds the OAuth
+/// client credentials of the user's own Google Cloud project. For a
+/// desktop app Google explicitly does not treat the client secret as
+/// confidential (it can't be — any installed app ships it), so keeping
+/// it in the portable config carries no extra risk.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GDriveConfig {
+    /// OAuth client ID of the "Desktop app" client.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    /// OAuth client secret of the same client.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
+}
+
+impl GDriveConfig {
+    /// Both halves present — sign-in and API work are possible.
+    pub fn is_configured(&self) -> bool {
+        !self.client_id.trim().is_empty() && !self.client_secret.trim().is_empty()
     }
 }
 
@@ -350,41 +378,6 @@ impl Config {
         Some(config)
     }
 
-    /// The configured rclone remote's `id`. `cloud.remote` is an
-    /// externally-tagged enum (`{Custom: {id: "…"}}`,
-    /// `{GoogleDrive: {id: "…"}}`, …) — every variant carries `id`.
-    pub fn cloud_remote_id(&self) -> Option<String> {
-        let inner = self.cloud.remote.as_ref()?.as_mapping()?;
-        for (_variant, fields) in inner {
-            if let Some(id) = fields.get("id").and_then(Value::as_str)
-                && !id.trim().is_empty()
-            {
-                return Some(id.trim().to_string());
-            }
-        }
-        None
-    }
-
-    /// Set the rclone remote by name (empty clears it). If the name
-    /// matches the existing remote's `id`, the typed variant (and any
-    /// credentials/config it holds) is preserved; a *different* name
-    /// writes Ludusavi's `Remote::Custom` shape: `{Custom: {id: …}}`.
-    pub fn set_cloud_remote(&mut self, id: &str) {
-        let id = id.trim();
-        if id.is_empty() {
-            self.cloud.remote = None;
-            return;
-        }
-        if self.cloud_remote_id().as_deref() == Some(id) {
-            return;
-        }
-        let mut fields = serde_yaml::Mapping::new();
-        fields.insert(Value::from("id"), Value::from(id));
-        let mut remote = serde_yaml::Mapping::new();
-        remote.insert(Value::from("Custom"), Value::Mapping(fields));
-        self.cloud.remote = Some(Value::Mapping(remote));
-    }
-
     /// The custom save path configured for `game`, if an active
     /// `customGames` entry exists for it.
     pub fn custom_game_path(&self, game: &str) -> Option<&str> {
@@ -453,30 +446,37 @@ apps:
     path: rclone.exe
     arguments: "--fast-list"
 "#;
-        let mut c: Config = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(c.cloud_remote_id().as_deref(), Some("remote-id"));
+        let c: Config = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(c.cloud.path, "ludusavi-backup");
         assert!(!c.cloud.synchronize);
         assert_eq!(c.apps.rclone.path, "rclone.exe");
         assert_eq!(c.apps.rclone.arguments, "--fast-list");
-
-        // Renaming to the SAME id keeps the GoogleDrive variant; a
-        // different name becomes Remote::Custom.
-        c.set_cloud_remote("remote-id");
+        // The rclone-era remote round-trips as an opaque value —
+        // Ludusavi compatibility without this app interpreting it.
         let v = serde_yaml::to_value(&c).unwrap();
         assert!(v["cloud"]["remote"]["GoogleDrive"].is_mapping());
-        c.set_cloud_remote("other");
-        let v = serde_yaml::to_value(&c).unwrap();
-        assert_eq!(v["cloud"]["remote"]["Custom"]["id"].as_str(), Some("other"));
 
-        // Empty name clears the remote; defaults populate via fix().
+        // Defaults populate via fix().
         let mut d: Config = serde_yaml::from_str("---\n{}").unwrap();
         d.fix();
         assert_eq!(d.cloud.path, "ludusavi-backup");
         assert!(d.cloud.synchronize);
-        assert_eq!(d.apps.rclone.path, "rclone");
-        assert!(d.apps.rclone.arguments.contains("--fast-list"));
-        assert!(d.cloud_remote_id().is_none());
+    }
+
+    #[test]
+    fn gdrive_block_roundtrips() {
+        let yaml =
+            "---\ngdrive:\n  clientId: abc.apps.googleusercontent.com\n  clientSecret: s3cr3t\n";
+        let c: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(c.gdrive.is_configured());
+        assert_eq!(c.gdrive.client_id, "abc.apps.googleusercontent.com");
+        let v = serde_yaml::to_value(&c).unwrap();
+        assert_eq!(v["gdrive"]["clientSecret"].as_str(), Some("s3cr3t"));
+        // Empty halves are omitted and unconfigured.
+        let c: Config = serde_yaml::from_str("---\n{}").unwrap();
+        assert!(!c.gdrive.is_configured());
+        let yaml = serde_yaml::to_string(&c).unwrap();
+        assert!(!yaml.contains("clientId"));
     }
 
     #[test]
