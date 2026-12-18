@@ -245,7 +245,11 @@ pub struct Retention {
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            full: 1,
+            // 5, not Ludusavi's 1: this app writes FULL snapshots only
+            // (no differentials), so a budget of 1 means every backup
+            // silently erases its predecessor — the exact data-loss
+            // scenario retention is supposed to prevent.
+            full: 5,
             differential: 0,
             rest: BTreeMap::new(),
         }
@@ -588,6 +592,6 @@ customGames: []
         config.fix();
         assert!(config.backup.path.ends_with("/ludusavi-backup"));
         assert_eq!(config.restore.path, config.backup.path);
-        assert_eq!(config.backup.retention.full, 1);
+        assert_eq!(config.backup.retention.full, 5);
     }
 }

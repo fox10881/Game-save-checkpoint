@@ -301,10 +301,17 @@ impl BackupLayout {
         games
     }
 
-    /// Perform a full backup of one game's scanned files.
-    /// Adapted from Ludusavi's `GameLayout::back_up` (full backups only,
-    /// loose files, no zip/differential).
-    pub fn back_up_game(&self, scan: &ScanInfo) -> BackupReport {
+    /// Back up one game's scanned files — full or differential, decided
+    /// per the app's design rule:
+    ///
+    /// * no previous backup, or EVERY file changed → **full**
+    /// * only some files changed → **diff** chained on the latest full,
+    ///   holding just the changed files plus tombstones for deletions
+    /// * the chain is already `retention_total` long → **full** regardless:
+    ///   one more diff would overflow the budget, and the retention pass
+    ///   that runs right after backup would prune the snapshot the user
+    ///   just made (or the ancestors it depends on) on the spot.
+    pub fn back_up_game(&self, scan: &ScanInfo, retention_total: u8) -> BackupReport {
         let mut report = BackupReport {
             game_name: scan.game_name.clone(),
             backup_name: None,
@@ -325,19 +332,67 @@ impl BackupLayout {
             .load_mapping(&scan.game_name)
             .unwrap_or_else(|| IndividualMapping::new(scan.game_name.clone()));
 
+        // Files the newest snapshot knows that are gone locally —
+        // deletion is a change too, even when every surviving file is
+        // byte-identical.
+        let previous_effective: BTreeMap<String, IndividualMappingFile> = mapping
+            .newest_snapshot()
+            .and_then(|(name, _)| mapping.effective_files(name))
+            .unwrap_or_default();
+        let deletions: Vec<String> = previous_effective
+            .keys()
+            .filter(|k| !scan.found_files.contains_key(*k))
+            .cloned()
+            .collect();
+
         // Like Ludusavi's constructive backups: skip if nothing changed.
-        if mapping.latest_backup().is_some() && scan.all_same() {
+        if mapping.latest_backup().is_some() && scan.all_same() && deletions.is_empty() {
             report.skipped_reason = Some("no changes since last backup".to_string());
             return report;
         }
 
-        let now = chrono::Utc::now();
-        let backup_name = format!("backup-{}", now.format("%Y%m%dT%H%M%SZ"));
+        let budget = retention_total.max(1) as usize;
+        let chain_len = mapping
+            .backups
+            .back()
+            .map(|f| 1 + f.children.len())
+            .unwrap_or(0);
+        let any_unchanged = scan
+            .found_files
+            .values()
+            .any(|f| f.change == ScanChange::Same);
+        let write_full = mapping.latest_backup().is_none()
+            || !any_unchanged
+            || chain_len >= budget;
 
+        // Snapshot names are the mapping's primary key AND the restore
+        // replay's lookup — two backups landing in the same second would
+        // share one folder and `effective_files` would match the wrong
+        // snapshot. Bump the clock until the name is unique.
+        let mut now = chrono::Utc::now();
+        let mut backup_name = format!("backup-{}", now.format("%Y%m%dT%H%M%SZ"));
+        let name_taken = |n: &str| {
+            mapping
+                .backups
+                .iter()
+                .any(|f| f.name == n || f.children.iter().any(|c| c.name == n))
+        };
+        while name_taken(&backup_name) {
+            now += chrono::Duration::seconds(1);
+            backup_name = format!("backup-{}", now.format("%Y%m%dT%H%M%SZ"));
+        }
+
+        // What goes into this snapshot: everything for a full, only
+        // New/Different files for a diff. `Unknown` never copies either
+        // way — it's the scan's "couldn't compare" marker.
         let mut backed_up_files: BTreeMap<String, IndividualMappingFile> = BTreeMap::new();
-
         for (original_path, file) in &scan.found_files {
-            if file.change == ScanChange::Unknown {
+            let copyable = match file.change {
+                ScanChange::Unknown => false,
+                ScanChange::Same => write_full,
+                ScanChange::New | ScanChange::Different => true,
+            };
+            if !copyable {
                 continue;
             }
             let (drive, plain_path) = split_drive(original_path);
@@ -366,19 +421,38 @@ impl BackupLayout {
             }
         }
 
-        if backed_up_files.is_empty() {
+        // A diff consisting of tombstones alone is still a real change
+        // (files were deleted); a copy failure on every file is not.
+        if backed_up_files.is_empty() && (write_full || deletions.is_empty()) {
             report.skipped_reason = Some("no files could be copied".to_string());
             return report;
         }
 
-        mapping.backups.push_back(FullBackup {
-            name: backup_name.clone(),
-            when: now,
-            os: Some(Os::HOST),
-            files: backed_up_files,
-            children: VecDeque::new(),
-            rest: BTreeMap::new(),
-        });
+        if write_full {
+            mapping.backups.push_back(FullBackup {
+                name: backup_name.clone(),
+                when: now,
+                os: Some(Os::HOST),
+                files: backed_up_files,
+                children: VecDeque::new(),
+                rest: BTreeMap::new(),
+            });
+        } else {
+            let diff_files: BTreeMap<String, Option<IndividualMappingFile>> = backed_up_files
+                .into_iter()
+                .map(|(k, v)| (k, Some(v)))
+                .chain(deletions.into_iter().map(|k| (k, None)))
+                .collect();
+            if let Some(full) = mapping.backups.back_mut() {
+                full.children.push_back(DifferentialBackup {
+                    name: backup_name.clone(),
+                    when: now,
+                    os: Some(Os::HOST),
+                    files: diff_files,
+                    rest: BTreeMap::new(),
+                });
+            }
+        }
 
         if let Err(e) = mapping.save(&Self::mapping_file(&game_folder)) {
             report.errors.push(format!("failed to save mapping.yaml: {e}"));
@@ -697,6 +771,159 @@ mod tests {
         }
     }
 
+    /// Scan builder with explicit change markers — the writer's
+    /// full/diff decision keys off these, so tests set them directly.
+    fn scan_marked(game: &str, files: &[(&Path, ScanChange)]) -> ScanInfo {
+        let mut found = BTreeMap::new();
+        for (p, change) in files {
+            let key = normalize(&p.to_string_lossy());
+            found.insert(
+                key,
+                ScannedFile {
+                    size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                    hash: "x".to_string(),
+                    change: change.clone(),
+                    mtime: None,
+                },
+            );
+        }
+        ScanInfo {
+            game_name: game.to_string(),
+            found_files: found,
+        }
+    }
+
+    fn write_saves(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
+        std::fs::create_dir_all(dir).unwrap();
+        names
+            .iter()
+            .map(|n| {
+                let p = dir.join(n);
+                std::fs::write(&p, b"save-data").unwrap();
+                p
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partial_change_writes_differential_not_full() {
+        let base = std::env::temp_dir().join("gsc-tests").join("diffwrite");
+        let _ = std::fs::remove_dir_all(&base);
+        let saves = base.join("saves");
+        let files = write_saves(&saves, &["a.sav", "b.sav"]);
+        let layout = BackupLayout::new(base.join("backup"));
+        let game = "DiffGame";
+
+        // First backup — everything New — must be a full.
+        let scan = scan_marked(game, &[(&files[0], ScanChange::New), (&files[1], ScanChange::New)]);
+        let r1 = layout.back_up_game(&scan, 5);
+        assert!(r1.backup_name.is_some());
+
+        // Second — one Same, one Different — must chain a diff holding
+        // ONLY the changed file.
+        let scan = scan_marked(game, &[(&files[0], ScanChange::Same), (&files[1], ScanChange::Different)]);
+        let r2 = layout.back_up_game(&scan, 5);
+        assert!(r2.backup_name.is_some());
+        assert_eq!(r2.files_copied, 1, "diff copies only the changed file");
+
+        let mapping = layout.load_mapping(game).unwrap();
+        assert_eq!(mapping.backups.len(), 1, "no new full for a partial change");
+        let diff = mapping.backups[0].children.iter().next().expect("diff child exists");
+        assert_eq!(diff.files.len(), 1);
+        let changed_key = normalize(&files[1].to_string_lossy());
+        assert!(diff.files.contains_key(&changed_key));
+        // The diff snapshot folder holds just the one file.
+        let diff_dir = base.join("backup").join(game).join(&diff.name);
+        let count = std::fs::read_dir(&diff_dir.join("drive-C")).map(|_| {
+            fn count_files(d: &Path) -> usize {
+                let mut n = 0;
+                for e in std::fs::read_dir(d).unwrap().flatten() {
+                    if e.path().is_dir() {
+                        n += count_files(&e.path());
+                    } else {
+                        n += 1;
+                    }
+                }
+                n
+            }
+            count_files(&diff_dir)
+        }).unwrap_or(0);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn all_changed_writes_new_full() {
+        let base = std::env::temp_dir().join("gsc-tests").join("allfull");
+        let _ = std::fs::remove_dir_all(&base);
+        let saves = base.join("saves");
+        let files = write_saves(&saves, &["a.sav", "b.sav"]);
+        let layout = BackupLayout::new(base.join("backup"));
+        let game = "FullGame";
+
+        let scan = scan_marked(game, &[(&files[0], ScanChange::New), (&files[1], ScanChange::New)]);
+        layout.back_up_game(&scan, 5);
+        // Every file Different — no survivors — forces a new full.
+        let scan = scan_marked(game, &[(&files[0], ScanChange::Different), (&files[1], ScanChange::Different)]);
+        layout.back_up_game(&scan, 5);
+
+        let mapping = layout.load_mapping(game).unwrap();
+        assert_eq!(mapping.backups.len(), 2, "second chain head expected");
+        assert!(mapping.backups[0].children.is_empty());
+    }
+
+    #[test]
+    fn chain_at_budget_forces_full_so_newest_survives() {
+        let base = std::env::temp_dir().join("gsc-tests").join("chaincap");
+        let _ = std::fs::remove_dir_all(&base);
+        let saves = base.join("saves");
+        let files = write_saves(&saves, &["a.sav", "b.sav"]);
+        let layout = BackupLayout::new(base.join("backup"));
+        let game = "CapGame";
+
+        // Budget 2: full + one diff fills the chain; the third backup
+        // must be a full or pruning would eat the just-written diff.
+        let scan = scan_marked(game, &[(&files[0], ScanChange::New), (&files[1], ScanChange::New)]);
+        layout.back_up_game(&scan, 2);
+        let scan = scan_marked(game, &[(&files[0], ScanChange::Same), (&files[1], ScanChange::Different)]);
+        layout.back_up_game(&scan, 2);
+        let scan = scan_marked(game, &[(&files[0], ScanChange::Same), (&files[1], ScanChange::Different)]);
+        layout.back_up_game(&scan, 2);
+
+        let mapping = layout.load_mapping(game).unwrap();
+        assert_eq!(mapping.backups.len(), 2, "chain cap must force a new full");
+        assert_eq!(mapping.backups[0].children.len(), 1);
+    }
+
+    #[test]
+    fn deletion_is_tombstoned_and_not_skipped() {
+        let base = std::env::temp_dir().join("gsc-tests").join("tombstone");
+        let _ = std::fs::remove_dir_all(&base);
+        let saves = base.join("saves");
+        let files = write_saves(&saves, &["a.sav", "b.sav"]);
+        let layout = BackupLayout::new(base.join("backup"));
+        let game = "TombGame";
+
+        let scan = scan_marked(game, &[(&files[0], ScanChange::New), (&files[1], ScanChange::New)]);
+        layout.back_up_game(&scan, 5);
+
+        // b.sav deleted locally, a.sav unchanged — must produce a diff
+        // with a None tombstone, and must NOT be skipped as "no changes".
+        std::fs::remove_file(&files[1]).unwrap();
+        let scan = scan_marked(game, &[(&files[0], ScanChange::Same)]);
+        let r = layout.back_up_game(&scan, 5);
+        assert!(r.backup_name.is_some(), "deletion alone still backs up: {:?}", r.skipped_reason);
+
+        let mapping = layout.load_mapping(game).unwrap();
+        let diff = mapping.backups[0].children.iter().next().expect("tombstone diff exists");
+        let deleted_key = normalize(&files[1].to_string_lossy());
+        assert_eq!(diff.files.get(&deleted_key), Some(&None), "tombstone recorded");
+
+        // Effective state after replay: the deleted file is gone.
+        let effective = mapping.effective_files(&diff.name).unwrap();
+        assert!(!effective.contains_key(&deleted_key));
+        assert_eq!(effective.len(), 1);
+    }
+
     #[test]
     fn restore_puts_files_back_at_original_paths() {
         let base = std::env::temp_dir().join("gsc-tests").join("restore");
@@ -710,7 +937,7 @@ mod tests {
 
         let layout = BackupLayout::new(base.join("backups"));
         std::fs::create_dir_all(&layout.base).unwrap();
-        let report = layout.back_up_game(&fake_scan("Restore Game", &[&file_a, &file_b]));
+        let report = layout.back_up_game(&fake_scan("Restore Game", &[&file_a, &file_b]), 5);
         assert_eq!(report.files_copied, 2);
 
         // Destroy the originals.

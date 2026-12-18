@@ -80,6 +80,14 @@ impl Rclone {
             // folder doesn't exist, so create it first.
             let _ = std::fs::create_dir_all(local);
         }
+        // Safety net against sync's mirror semantics: anything the
+        // sync would DELETE remotely (pruned snapshots, above all) is
+        // archived instead of destroyed. The archive must NOT live
+        // inside the synced tree — sync would treat its contents as
+        // remote extras and delete them right back — so it sits as a
+        // sibling. Snapshot names are timestamped, so collisions can't
+        // happen in practice.
+        let archive = self.remote_path(&format!("{cloud_path}-archive"));
         let sync_args = vec![
             "sync".to_string(),
             "-v".to_string(),
@@ -88,6 +96,8 @@ impl Rclone {
             // Terminal progress output is incompatible with the JSON
             // log; a flag also overrides RCLONE_PROGRESS.
             "--progress=false".to_string(),
+            "--backup-dir".to_string(),
+            archive,
             normalize(&local.to_string_lossy()),
             self.remote_path(cloud_path),
         ];

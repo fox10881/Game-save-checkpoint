@@ -793,7 +793,7 @@ impl CheckpointApp {
 
             for scan in &targets {
                 send(Msg::Status(trf("backup.progress", &[("name", &scan.game_name)])));
-                let mut report = layout.back_up_game(scan);
+                let mut report = layout.back_up_game(scan, retention_total);
                 if report.backup_name.is_some() {
                     report.pruned =
                         layout.enforce_total_retention(&scan.game_name, retention_total);

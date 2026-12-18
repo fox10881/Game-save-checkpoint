@@ -438,7 +438,7 @@ mod tests {
         // Backup: copies files and writes mapping.yaml.
         let layout = BackupLayout::new(base.join("backups"));
         std::fs::create_dir_all(&layout.base).unwrap();
-        let report = layout.back_up_game(&scan);
+        let report = layout.back_up_game(&scan, 5);
         assert_eq!(report.files_copied, 2);
         let backup_name = report.backup_name.expect("backup should be created");
         let game_folder = layout.game_folder("Test Game");
@@ -451,7 +451,7 @@ mod tests {
         let previous = mapping.latest_backup().map(|b| b.files.clone());
         let rescan = scan_game_for_backup("Test Game", game, &[], &[], previous.as_ref());
         assert!(rescan.all_same());
-        let report2 = layout.back_up_game(&rescan);
+        let report2 = layout.back_up_game(&rescan, 5);
         assert!(report2.backup_name.is_none());
         assert_eq!(report2.skipped_reason.as_deref(), Some("no changes since last backup"));
 
@@ -464,7 +464,7 @@ mod tests {
             .find(|(k, _)| k.ends_with("slot1.sav"))
             .unwrap();
         assert_eq!(changed.1.change, ScanChange::Different);
-        let report3 = layout.back_up_game(&rescan2);
+        let report3 = layout.back_up_game(&rescan2, 5);
         assert!(report3.backup_name.is_some());
 
         // Backed-up game is discoverable.
