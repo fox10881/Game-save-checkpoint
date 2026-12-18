@@ -24,6 +24,7 @@ sha1 = "0.11.0"
 tray-icon = "0.28.0"
 unicode-bidi = "0.3.18"
 ureq = { version = "2", features = ["json"] }
+webbrowser = "1"
 walkdir = "2.5.0"
 
 [build-dependencies]

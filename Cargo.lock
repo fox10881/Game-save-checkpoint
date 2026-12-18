@@ -1239,6 +1239,7 @@ dependencies = [
  "unicode-bidi",
  "ureq",
  "walkdir",
+ "webbrowser",
 ]
 
 [[package]]

@@ -105,13 +105,22 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Open `url` in the system browser.
+/// Open `url` in the system browser. Goes through ShellExecuteW (via
+/// the `webbrowser` crate) rather than `cmd /c start` — cmd re-parses
+/// the command line and the OAuth URL's `&` parameter separators are
+/// cmd command separators too, so the browser would receive only the
+/// fragment before the first `&` (Google then rejects the request with
+/// "required parameter is missing: response_type").
 fn open_browser(url: &str) {
+    if webbrowser::open(url).is_ok() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
+        // rundll32 takes the URL as-is — no cmd metacharacter reparsing.
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
@@ -334,10 +343,27 @@ struct Tree {
 }
 
 impl Tree {
+    /// Key on the literal `"root"` alias rather than the drive root's
+    /// canonical id: with the `drive.file` scope the app cannot even
+    /// READ the root folder (`GET files/root` is a 404), so the real
+    /// id is unknowable — and unneeded. Creation accepts the `"root"`
+    /// alias as a parent, and every parent reference pointing outside
+    /// the app's own visible tree is, by definition, the drive root —
+    /// so normalizing those references to the alias keeps one
+    /// consistent key space.
+    const ROOT_KEY: &'static str = "root";
+
     fn build(entries: Vec<Entry>) -> Self {
+        let ids: std::collections::HashSet<String> =
+            entries.iter().map(|e| e.id.clone()).collect();
         let mut by_id = HashMap::new();
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
-        for e in entries {
+        for mut e in entries {
+            for p in &mut e.parents {
+                if !ids.contains(p) {
+                    *p = Self::ROOT_KEY.to_string();
+                }
+            }
             for p in &e.parents {
                 children.entry(p.clone()).or_default().push(e.id.clone());
             }
@@ -395,10 +421,6 @@ pub struct GDrive {
     client_id: String,
     client_secret: String,
     tokens: Tokens,
-    /// Drive's root folder canonical id — the API reports real ids in
-    /// `parents`, never the literal `root` alias, so tree lookups must
-    /// key on this. Resolved once per client.
-    root_id: Option<String>,
 }
 
 /// Summary of one mirror-upload run, for the status line.
@@ -407,6 +429,15 @@ pub struct SyncStats {
     pub archived: usize,
     pub skipped: usize,
     pub bytes: u64,
+}
+
+/// Structured progress report — counts plus a preformatted throughput.
+/// The UI decides the rendering (ring, label, ...); numbers carry no
+/// locale because digits read the same in both app languages.
+pub struct Progress {
+    pub done: usize,
+    pub total: usize,
+    pub speed: String,
 }
 
 impl GDrive {
@@ -418,7 +449,6 @@ impl GDrive {
             client_id: client_id.trim().to_string(),
             client_secret: client_secret.trim().to_string(),
             tokens,
-            root_id: None,
         })
     }
 
@@ -475,22 +505,6 @@ impl GDrive {
             }
         }
         Err("unauthorized".to_string())
-    }
-
-    /// The canonical id of My Drive's root. `files/root` accepts the
-    /// alias and answers the real id — which is what `parents` arrays
-    /// actually carry for top-level entries.
-    fn resolve_root_id(&mut self) -> Result<String, String> {
-        if let Some(id) = &self.root_id {
-            return Ok(id.clone());
-        }
-        let json = self.get_json(&format!("{API}/files/root?fields=id"))?;
-        let id = json["id"]
-            .as_str()
-            .ok_or("root lookup returned no id")?
-            .to_string();
-        self.root_id = Some(id.clone());
-        Ok(id)
     }
 
     /// Every file and folder visible to the app, all pages.
@@ -604,16 +618,19 @@ impl GDrive {
         Some(current)
     }
 
-    /// Resumable-upload session + one whole-file PUT. Returns the new
-    /// file id on creation (empty string for content-only updates).
+    /// Resumable-upload session + one whole-file PUT. `method` is POST
+    /// for creation, PATCH for content replacement (Drive's protocol
+    /// distinguishes them). Returns the new file id on creation (empty
+    /// string for content-only updates).
     fn upload_bytes(
         &mut self,
+        method: &str,
         session_url: &str,
         meta: serde_json::Value,
         bytes: &[u8],
     ) -> Result<String, String> {
         let token = self.access_token()?;
-        let resp = ureq::post(session_url)
+        let resp = ureq::request(method, session_url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Content-Type", "application/json; charset=UTF-8")
             .set("X-Upload-Content-Type", "application/octet-stream")
@@ -654,6 +671,7 @@ impl GDrive {
     fn create_file(&mut self, name: &str, parent: &str, bytes: &[u8]) -> Result<String, String> {
         let meta = serde_json::json!({ "name": name, "parents": [parent] });
         self.upload_bytes(
+            "POST",
             &format!("{UPLOAD_API}/files?uploadType=resumable"),
             meta,
             bytes,
@@ -663,6 +681,7 @@ impl GDrive {
     /// Replace the content of an existing remote file.
     fn update_file(&mut self, id: &str, bytes: &[u8]) -> Result<(), String> {
         self.upload_bytes(
+            "PATCH",
             &format!("{UPLOAD_API}/files/{id}?uploadType=resumable"),
             serde_json::json!({}),
             bytes,
@@ -721,15 +740,19 @@ impl GDrive {
         &mut self,
         local: &Path,
         cloud_path: &str,
-        progress: &mut dyn FnMut(String),
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<SyncStats, String> {
         if !local.is_dir() {
             std::fs::create_dir_all(local).map_err(|e| e.to_string())?;
         }
-        progress("listing cloud files...".to_string());
+        progress(Progress {
+            done: 0,
+            total: 0,
+            speed: "…".to_string(),
+        });
         let entries = self.list_all()?;
         let mut tree = Tree::build(entries);
-        let drive_root = self.resolve_root_id()?;
+        let drive_root = Tree::ROOT_KEY;
 
         let segments: Vec<&str> = cloud_path
             .split('/')
@@ -767,6 +790,7 @@ impl GDrive {
         let mut folder_cache: HashMap<String, String> = HashMap::new();
         let total = local_files.len();
         let mut done = 0;
+        let started = std::time::Instant::now();
 
         for (rel, local_path) in &local_files {
             done += 1;
@@ -783,7 +807,11 @@ impl GDrive {
                 stats.skipped += 1;
                 continue;
             }
-            progress(format!("uploading {rel} ({done}/{total})"));
+            progress(Progress {
+                done,
+                total,
+                speed: fmt_speed(stats.bytes, started.elapsed().as_secs_f64()),
+            });
 
             // Parent folder chain inside the backup root, created
             // lazily and cached — most files share their parents.
@@ -840,8 +868,15 @@ impl GDrive {
                 .filter(|s| !s.trim().is_empty())
                 .collect();
             let archive_root = self.ensure_path(&mut tree, &drive_root, &archive_segments)?;
+            let arch_total = extras.len();
+            let mut arch_done = 0;
             for (rel, e) in extras {
-                progress(format!("archiving {rel}"));
+                arch_done += 1;
+                progress(Progress {
+                    done: arch_done,
+                    total: arch_total,
+                    speed: "…".to_string(),
+                });
                 let dest_parent = if let Some(pos) = rel.rfind('/') {
                     let dir = &rel[..pos];
                     let cache_key = format!("@archive/{dir}");
@@ -893,12 +928,16 @@ impl GDrive {
         &mut self,
         cloud_path: &str,
         local: &Path,
-        progress: &mut dyn FnMut(String),
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<usize, String> {
-        progress("listing cloud files...".to_string());
+        progress(Progress {
+            done: 0,
+            total: 0,
+            speed: "…".to_string(),
+        });
         let entries = self.list_all()?;
         let tree = Tree::build(entries);
-        let drive_root = self.resolve_root_id()?;
+        let drive_root = Tree::ROOT_KEY;
         let segments: Vec<&str> = cloud_path
             .split('/')
             .filter(|s| !s.trim().is_empty())
@@ -911,6 +950,8 @@ impl GDrive {
         let total = files.len();
         let mut downloaded = 0;
         let mut done = 0;
+        let mut dl_bytes = 0u64;
+        let started = std::time::Instant::now();
         for (rel, e) in files {
             done += 1;
             let dest = local.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -920,7 +961,11 @@ impl GDrive {
             {
                 continue;
             }
-            progress(format!("downloading {rel} ({done}/{total})"));
+            progress(Progress {
+                done,
+                total,
+                speed: fmt_speed(dl_bytes, started.elapsed().as_secs_f64()),
+            });
             if let Some(dir) = dest.parent() {
                 std::fs::create_dir_all(dir).map_err(|e2| e2.to_string())?;
             }
@@ -935,6 +980,7 @@ impl GDrive {
                 std::fs::File::create(&dest).map_err(|e2| format!("{}: {e2}", dest.display()))?;
             std::io::copy(&mut reader, &mut file).map_err(|e2| format!("{rel}: {e2}"))?;
             downloaded += 1;
+            dl_bytes += e.size;
         }
         Ok(downloaded)
     }
@@ -945,7 +991,7 @@ impl GDrive {
     pub fn purge_game(&mut self, cloud_path: &str, game_folder: &str) -> Result<(), String> {
         let entries = self.list_all()?;
         let tree = Tree::build(entries);
-        let drive_root = self.resolve_root_id()?;
+        let drive_root = Tree::ROOT_KEY;
         let mut errs = vec![];
         for base in [cloud_path.to_string(), format!("{cloud_path}-archive")] {
             let segments: Vec<&str> = base.split('/').filter(|s| !s.trim().is_empty()).collect();
@@ -962,6 +1008,19 @@ impl GDrive {
         } else {
             Err(errs.join("; "))
         }
+    }
+}
+
+/// Human-readable throughput: average `bytes` over `secs`.
+fn fmt_speed(bytes: u64, secs: f64) -> String {
+    if secs < 1.0 || bytes == 0 {
+        return "…".to_string();
+    }
+    let bps = bytes as f64 / secs;
+    if bps >= 1_048_576.0 {
+        format!("{:.1} MB/s", bps / 1_048_576.0)
+    } else {
+        format!("{:.0} KB/s", bps / 1024.0)
     }
 }
 

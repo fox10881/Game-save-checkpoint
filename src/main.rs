@@ -427,6 +427,12 @@ enum Msg {
     BackupFinished,
     RestoreDone(backup::RestoreReport),
     RestoreFinished,
+    /// Live sync progress: files examined out of total, preformatted speed.
+    CloudProgress {
+        done: usize,
+        total: usize,
+        speed: String,
+    },
     /// Worker-thread result of a cloud upload sync: stats summary or error.
     CloudSyncDone(Result<(usize, usize, u64), String>),
     /// Worker-thread result of a cloud download (recovery) run.
@@ -541,6 +547,9 @@ struct CheckpointApp {
     /// A cloud operation (upload sync or recovery download) is running
     /// on a worker thread.
     cloud_syncing: bool,
+    /// Live cloud-sync counters (done, total, preformatted speed) for
+    /// the toolbar progress ring — `None` when idle.
+    sync_progress: Option<(usize, usize, String)>,
     /// Signed-in Google account (from the token file) — `None` when
     /// signed out. Drives button state without any network calls.
     cloud_email: Option<String>,
@@ -669,6 +678,7 @@ impl CheckpointApp {
             auto_sync_pending: false,
             draft_show_icons: false,
             cloud_syncing: false,
+            sync_progress: None,
             cloud_email: gdrive::saved_tokens().map(|t| t.email),
             cloud_signing_in: false,
             draft_cloud_path: String::new(),
@@ -986,12 +996,14 @@ impl CheckpointApp {
 
         std::thread::spawn(move || {
             log::info!("cloud sync started: {}", cloud_path);
-            let _ = tx.send(Msg::Status(tr("cloud.syncing")));
-            ctx.request_repaint();
             let tx2 = tx.clone();
             let ctx2 = ctx.clone();
-            let mut progress = move |s: String| {
-                let _ = tx2.send(Msg::Status(s));
+            let mut progress = move |p: gdrive::Progress| {
+                let _ = tx2.send(Msg::CloudProgress {
+                    done: p.done,
+                    total: p.total,
+                    speed: p.speed,
+                });
                 ctx2.request_repaint();
             };
             let result = drive
@@ -1032,12 +1044,14 @@ impl CheckpointApp {
 
         std::thread::spawn(move || {
             log::info!("cloud download started: {}", cloud_path);
-            let _ = tx.send(Msg::Status(tr("cloud.downloading")));
-            ctx.request_repaint();
             let tx2 = tx.clone();
             let ctx2 = ctx.clone();
-            let mut progress = move |s: String| {
-                let _ = tx2.send(Msg::Status(s));
+            let mut progress = move |p: gdrive::Progress| {
+                let _ = tx2.send(Msg::CloudProgress {
+                    done: p.done,
+                    total: p.total,
+                    speed: p.speed,
+                });
                 ctx2.request_repaint();
             };
             let result = drive.download_all(&cloud_path, &backup_dir, &mut progress);
@@ -1462,8 +1476,12 @@ impl CheckpointApp {
                         }
                     };
                 }
+                Msg::CloudProgress { done, total, speed } => {
+                    self.sync_progress = Some((done, total, speed));
+                }
                 Msg::CloudSyncDone(result) => {
                     self.cloud_syncing = false;
+                    self.sync_progress = None;
                     done = true;
                     self.status_line = match result {
                         Ok((uploaded, archived, bytes)) => {
@@ -1490,6 +1508,7 @@ impl CheckpointApp {
                 }
                 Msg::CloudDownloadDone(result) => {
                     self.cloud_syncing = false;
+                    self.sync_progress = None;
                     done = true;
                     match result {
                         Ok(count) => {
@@ -3269,30 +3288,45 @@ impl CheckpointApp {
                         });
 
                     if self.busy() {
-                        ui.add(egui::Spinner::new());
-                        ui.label(
-                            RichText::new(if self.scanning {
-                                tr("busy.scanning")
-                            } else if self.restoring {
-                                tr("busy.restoring")
-                            } else if self.manifest_updating {
-                                tr("busy.manifest")
-                            } else if self.cloud_syncing {
-                                tr("busy.syncing")
+                        if self.cloud_syncing {
+                            // Compact progress: ring + counts + speed —
+                            // no phase text, no filenames.
+                            let (done, total, speed) = self
+                                .sync_progress
+                                .clone()
+                                .unwrap_or((0, 0, "…".to_string()));
+                            let frac = if total > 0 {
+                                done as f32 / total as f32
                             } else {
-                                tr("busy.backing_up")
-                            })
-                            .color(colors().text_weak),
-                        );
+                                0.0
+                            };
+                            progress_ring(ui, frac);
+                            let counts = if total > 0 {
+                                format!("{done}/{total}")
+                            } else {
+                                "…".to_string()
+                            };
+                            ui.label(
+                                RichText::new(format!("{counts} · {speed}"))
+                                    .size(11.0)
+                                    .color(colors().text_weak),
+                            );
+                        } else {
+                            ui.add(egui::Spinner::new());
+                            ui.label(
+                                RichText::new(if self.scanning {
+                                    tr("busy.scanning")
+                                } else if self.restoring {
+                                    tr("busy.restoring")
+                                } else if self.manifest_updating {
+                                    tr("busy.manifest")
+                                } else {
+                                    tr("busy.backing_up")
+                                })
+                                .color(colors().text_weak),
+                            );
+                        }
                     }
-                    // Status line (was the bottom bar) — truncated to fit.
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&self.status_line).size(11.0).color(colors().text_weak),
-                        )
-                        .truncate(),
-                    );
-
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let backup_mode = self.mode == Mode::Backup;
                         let checked = self
@@ -3386,6 +3420,19 @@ impl CheckpointApp {
                             .color(colors().text_weak),
                         );
                         ui.separator();
+                        // Status line (was the bottom bar). Lives inside
+                        // the right-to-left strip as its last item so it
+                        // fills exactly the leftover middle width — added
+                        // before the strip it would claim the full row and
+                        // the buttons would overlap its tail.
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&self.status_line)
+                                    .size(11.0)
+                                    .color(colors().text_weak),
+                            )
+                            .truncate(),
+                        );
                     });
                 });
             });
@@ -4508,6 +4555,9 @@ fn debug_scan() {
         Msg::ManifestUpdateDone { error, modified, .. } => {
             log::info!("[manifest] modified={modified} error={error:?}")
         }
+        Msg::CloudProgress { done, total, speed } => {
+            log::info!("[cloud-progress] {done}/{total} {speed}")
+        }
         Msg::CloudSyncDone(r) => log::info!("[cloud] {r:?}"),
         Msg::CloudDownloadDone(r) => log::info!("[cloud-download] {r:?}"),
         Msg::CloudSignInDone(r) => log::info!("[cloud-signin] {r:?}"),
@@ -4574,6 +4624,34 @@ fn translate_reason(reason: &str) -> String {
         _ => return reason.to_string(),
     };
     tr(key)
+}
+
+/// Determinate circular progress indicator: faint background ring with
+/// an accent arc sweeping clockwise from 12 o'clock. egui has no
+/// built-in determinate ring, so the arc is a short polyline chain
+/// sampled along the sweep angle.
+fn progress_ring(ui: &mut egui::Ui, fraction: f32) {
+    let size = 20.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let center = rect.center();
+    let radius = size / 2.0 - 2.5;
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(2.2, colors().border));
+    let frac = fraction.clamp(0.0, 1.0);
+    if frac > 0.001 {
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        let start = -FRAC_PI_2;
+        let sweep = TAU * frac;
+        let steps = (48.0 * frac).ceil().max(2.0) as usize;
+        let pts: Vec<egui::Pos2> = (0..=steps)
+            .map(|i| {
+                let angle = start + sweep * (i as f32 / steps as f32);
+                center + Vec2::new(angle.cos(), angle.sin()) * radius
+            })
+            .collect();
+        ui.painter()
+            .add(egui::Shape::line(pts, Stroke::new(2.2, colors().accent)));
+    }
 }
 
 /// `ScanChange::label()` is a backend string; map to `change.*` keys.
