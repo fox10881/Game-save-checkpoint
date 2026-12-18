@@ -38,6 +38,12 @@ pub struct ManifestCache {
     pub checked: Option<chrono::DateTime<chrono::Utc>>,
     /// When the manifest content last actually changed.
     pub updated: Option<chrono::DateTime<chrono::Utc>>,
+    /// The upstream content date — when the manifest data itself was
+    /// last published (GitHub commit date), NOT when we happened to
+    /// press the update button. This is the date users actually mean
+    /// when they ask "how fresh is the database".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_date: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(flatten)]
     pub rest: BTreeMap<String, Value>,
 }
@@ -71,13 +77,21 @@ impl Cache {
 
     /// Record the result of a manifest update, mirroring
     /// Ludusavi's `Cache::update_manifest`.
-    pub fn update_manifest(&mut self, etag: Option<String>, timestamp: chrono::DateTime<chrono::Utc>, modified: bool) {
+    pub fn update_manifest(&mut self, etag: Option<String>, timestamp: chrono::DateTime<chrono::Utc>, modified: bool, content_date: Option<chrono::DateTime<chrono::Utc>>) {
         let entry = self.manifests.entry(MANIFEST_URL.to_string()).or_default();
         entry.etag = etag;
         entry.checked = Some(timestamp);
         if modified {
             entry.updated = Some(timestamp);
         }
+        if content_date.is_some() {
+            entry.content_date = content_date;
+        }
+    }
+
+    /// Upstream content date for the primary manifest.
+    pub fn manifest_content_date(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.manifests.get(MANIFEST_URL).and_then(|m| m.content_date)
     }
 
     /// ETag + timestamps for the primary manifest (for the Settings UI).

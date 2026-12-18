@@ -357,6 +357,21 @@ impl Manifest {
                 if parsed.0.is_empty() {
                     return Err(tr("scan.download_err_keep"));
                 }
+                // Honesty check: GitHub's ETags are NOT stable content
+                // hashes (verified — identical bytes served under two
+                // different etags within hours), so If-None-Match
+                // almost never 304s and nearly every check comes back
+                // as a full 17 MB download. Reporting THAT as
+                // "updated" is how the app ends up crying wolf: the
+                // content decides what modified means, not the HTTP
+                // status. The fresh etag is still returned either way.
+                let unchanged = std::fs::read(path).is_ok_and(|old| old.as_slice() == content.as_bytes());
+                if unchanged {
+                    return Ok(ManifestUpdate {
+                        etag,
+                        modified: false,
+                    });
+                }
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
                 }
@@ -374,6 +389,32 @@ impl Manifest {
             }),
             Err(e) => Err(format!("Failed to download manifest: {e}")),
         }
+    }
+
+    /// The TRUE content date of the upstream manifest — the commit
+    /// date of `data/manifest.yaml` in the ludusavi-manifest repo.
+    /// raw.githubusercontent.com serves no Last-Modified header, so
+    /// the commits API is the only honest source. Failure is not
+    /// fatal: callers keep whatever date they already had.
+    pub fn fetch_upstream_date() -> Option<chrono::DateTime<chrono::Utc>> {
+        let json = ureq::get(
+            "https://api.github.com/repos/mtkennerly/ludusavi-manifest/commits?path=data/manifest.yaml&per_page=1",
+        )
+        .set("User-Agent", "game-save-checkpoint")
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .ok()?
+        .into_json::<ureq::serde_json::Value>()
+        .ok()?;
+    let raw = json
+        .get(0)?
+        .get("commit")?
+        .get("committer")?
+        .get("date")?
+        .as_str()?;
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|d| d.with_timezone(&chrono::Utc))
     }
 
     /// Follow `alias` entries to the canonical game name,

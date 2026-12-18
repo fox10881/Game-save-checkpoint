@@ -433,6 +433,7 @@ enum Msg {
         checked: chrono::DateTime<chrono::Utc>,
         updated: Option<chrono::DateTime<chrono::Utc>>,
         modified: bool,
+        content_date: Option<chrono::DateTime<chrono::Utc>>,
         error: Option<String>,
     },
 }
@@ -459,6 +460,9 @@ struct CheckpointApp {
     manifest_updating: bool,
     manifest_checked: Option<chrono::DateTime<chrono::Utc>>,
     manifest_updated: Option<chrono::DateTime<chrono::Utc>>,
+    /// Upstream publish date of the manifest data itself — what the
+    /// user actually means by "how old is the database".
+    manifest_content_date: Option<chrono::DateTime<chrono::Utc>>,
     /// Reports from the finished backup run, shown in the summary modal.
     backup_results: Vec<BackupReport>,
     show_backup_summary: bool,
@@ -592,7 +596,9 @@ impl CheckpointApp {
         // Arabic-capable fallback font for RTL glyphs.
         install_fallback_fonts(&cc.egui_ctx);
         let backup_dir = resolve_portable(&config.backup.path);
-        let (manifest_checked, manifest_updated) = cache::Cache::load().manifest_info();
+        let boot_cache = cache::Cache::load();
+        let (manifest_checked, manifest_updated) = boot_cache.manifest_info();
+        let manifest_content_date = boot_cache.manifest_content_date();
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         // Background image-fetch worker (CDN download / exe parsing).
         let (image_tx, job_rx) = std::sync::mpsc::channel::<ImageJob>();
@@ -620,6 +626,7 @@ impl CheckpointApp {
             manifest_updating: false,
             manifest_checked,
             manifest_updated,
+            manifest_content_date,
             backup_results: vec![],
             show_backup_summary: false,
             pending_restore: vec![],
@@ -995,12 +1002,16 @@ impl CheckpointApp {
                     checked: chrono::Utc::now(),
                     updated: None,
                     modified: false,
+                    content_date: None,
                     error: Some(tr("manifest.no_dir")),
                 });
                 return;
             };
 
             let update_result = Manifest::update(&ludusavi_cache, old_etag.as_deref());
+            // The content date is the upstream commit date — independent
+            // of whether THIS check re-downloaded anything.
+            let content_date = Manifest::fetch_upstream_date();
             // A fresh download is validated with a full parse — same
             // ~700 MB of serde_yaml churn as a scan. Hand it back before
             // this worker exits.
@@ -1013,7 +1024,7 @@ impl CheckpointApp {
                         let _ = std::fs::copy(&ludusavi_cache, &local_cache);
                     }
                     let mut cache = cache::Cache::load();
-                    cache.update_manifest(update.etag, now, update.modified);
+                    cache.update_manifest(update.etag, now, update.modified, content_date);
                     if let Err(e) = cache.save() {
                         send(Msg::Status(trf("manifest.cache_err", &[("err", &e)])));
                     }
@@ -1021,6 +1032,7 @@ impl CheckpointApp {
                         checked: now,
                         updated: update.modified.then_some(now),
                         modified: update.modified,
+                        content_date,
                         error: None,
                     });
                 }
@@ -1028,6 +1040,7 @@ impl CheckpointApp {
                     checked: chrono::Utc::now(),
                     updated: None,
                     modified: false,
+                    content_date,
                     error: Some(e),
                 }),
             }
@@ -1297,6 +1310,7 @@ impl CheckpointApp {
                     checked,
                     updated,
                     modified,
+                    content_date,
                     error,
                 } => {
                     self.manifest_updating = false;
@@ -1304,6 +1318,9 @@ impl CheckpointApp {
                     self.manifest_checked = Some(checked);
                     if let Some(u) = updated {
                         self.manifest_updated = Some(u);
+                    }
+                    if let Some(d) = content_date {
+                        self.manifest_content_date = Some(d);
                     }
                     self.status_line = match (&error, modified) {
                         (Some(e), _) => {
@@ -1789,8 +1806,8 @@ impl CheckpointApp {
                 ui.label(RichText::new(tr("settings.last_checked")).size(11.5).color(colors().text_weak));
                 ui.label(RichText::new(fmt_ts(self.manifest_checked)).size(11.5));
                 ui.add_space(16.0);
-                ui.label(RichText::new(tr("settings.last_updated")).size(11.5).color(colors().text_weak));
-                ui.label(RichText::new(fmt_ts(self.manifest_updated)).size(11.5));
+                ui.label(RichText::new(tr("settings.data_date")).size(11.5).color(colors().text_weak));
+                ui.label(RichText::new(fmt_ts(self.manifest_content_date)).size(11.5));
             });
             rtl_label(
                 ui,
@@ -3322,6 +3339,8 @@ impl CheckpointApp {
         let mut delete_clicked = false;
         let mut custom_clicked = false;
         let mut verify_clicked = false;
+        let mut set_image_clicked = false;
+        let mut reset_image_clicked = false;
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -3385,6 +3404,22 @@ impl CheckpointApp {
                         );
                     } else if ui.button(tr("details.verify_saves")).clicked() {
                         verify_clicked = true;
+                    }
+                    // Manual image override — for games Steam can't
+                    // serve (non-Steam stores, repacks, anything the
+                    // automatic chain missed). Reset only exists when
+                    // an override is actually in place.
+                    if ui
+                        .button(tr("details.set_image"))
+                        .on_hover_text(tr("details.set_image_hint"))
+                        .clicked()
+                    {
+                        set_image_clicked = true;
+                    }
+                    if icons::has_custom_image(&self.cache_dir, &row.name)
+                        && ui.button(tr("details.reset_image")).clicked()
+                    {
+                        reset_image_clicked = true;
                     }
                 });
                 if let Some(custom) = self.config.custom_game_path(&row.name) {
@@ -3639,6 +3674,33 @@ impl CheckpointApp {
                 Ok(()) => trf("details.verified_status", &[("name", &name)]),
                 Err(e) => trf("settings.save_err", &[("err", &e)]),
             };
+        }
+        if set_image_clicked && let Some(name) = self.selected.clone() {
+            let picked = rfd::FileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"])
+                .pick_file();
+            if let Some(path) = picked {
+                match icons::set_custom_image(&self.cache_dir, &name, &path) {
+                    Ok(()) => {
+                        // Invalidate both ends of the automatic pipeline
+                        // so the next frame re-fetches — and the custom
+                        // override is now first in the chain.
+                        self.image_cache.remove(&name);
+                        self.image_failed.remove(&name);
+                        self.status_line = trf("details.image_set", &[("name", &name)]);
+                    }
+                    Err(e) => {
+                        self.status_line = trf("details.image_err", &[("err", &e)]);
+                    }
+                }
+            }
+        }
+        if reset_image_clicked && let Some(name) = self.selected.clone() {
+            if icons::remove_custom_image(&self.cache_dir, &name) {
+                self.image_cache.remove(&name);
+                self.image_failed.remove(&name);
+                self.status_line = trf("details.image_reset", &[("name", &name)]);
+            }
         }
     }
 }

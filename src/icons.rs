@@ -326,16 +326,81 @@ fn resolve_image_url(
     resolved
 }
 
-/// Full fallback chain for the card image: classic CDN header (which
-/// also reads every disk-cached file regardless of origin scheme),
-/// then the storesearch+appdetails resolution for hash-versioned
-/// assets, else the embedded exe icon.
+/// Where a user-picked image lives: one PNG per game, keyed by the
+/// normalized name so it never depends on Steam at all. Always a real
+/// PNG — the picker re-encodes whatever format the user chose.
+fn custom_image_path(cache_dir: &Path, game_name: &str) -> PathBuf {
+    cache_dir
+        .join("images")
+        .join("custom")
+        .join(format!("{}.png", name_key(game_name)))
+}
+
+pub fn has_custom_image(cache_dir: &Path, game_name: &str) -> bool {
+    custom_image_path(cache_dir, game_name).is_file()
+}
+
+/// The user-override entry point of the fallback chain: decode,
+/// downscale anything wider than the Steam header width (keeps the
+/// cache small — a 4K screenshot would otherwise sit there at tens of
+/// MB), re-encode as PNG. Any decode failure is reported so the UI can
+/// say why the file was rejected.
+pub fn set_custom_image(
+    cache_dir: &Path,
+    game_name: &str,
+    source: &Path,
+) -> Result<(), String> {
+    let img = image::load_from_memory(&std::fs::read(source).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("not a readable image: {e}"))?;
+    let img = if img.width() > 460 {
+        let h = (460u64 * img.height() as u64 / img.width() as u64).max(1) as u32;
+        image::DynamicImage::ImageRgba8(image::imageops::resize(
+            &img,
+            460,
+            h,
+            image::imageops::FilterType::Lanczos3,
+        ))
+    } else {
+        img
+    };
+    let dest = custom_image_path(cache_dir, game_name);
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(&dest, buf.into_inner()).map_err(|e| e.to_string())
+}
+
+/// Drop the override so the automatic chain (Steam/exe) takes over
+/// again. Returns whether a file was actually there.
+pub fn remove_custom_image(cache_dir: &Path, game_name: &str) -> bool {
+    let path = custom_image_path(cache_dir, game_name);
+    path.is_file() && std::fs::remove_file(path).is_ok()
+}
+
+fn read_custom_image(cache_dir: &Path, game_name: &str) -> Option<ColorImage> {
+    let bytes = std::fs::read(custom_image_path(cache_dir, game_name)).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    Some(ColorImage::from_rgba_unmultiplied([w, h], img.as_raw()))
+}
+
+/// Full fallback chain for the card image: the user's own override
+/// first (explicit choice beats every automatic source), then the
+/// classic CDN header (which also reads every disk-cached file
+/// regardless of origin scheme), then the storesearch+appdetails
+/// resolution for hash-versioned assets, else the embedded exe icon.
 pub fn fetch_game_image(
     game_name: &str,
     steam_id: Option<u32>,
     hint_dir: &str,
     cache_dir: &Path,
 ) -> Option<ColorImage> {
+    if let Some(img) = read_custom_image(cache_dir, game_name) {
+        return Some(img);
+    }
     if let Some(id) = steam_id
         && let Some(img) = steam_header(id, cache_dir)
     {
@@ -387,6 +452,57 @@ mod tests {
         assert_eq!(pick_appid(&empty, "x"), None);
         let total_empty = ureq::serde_json::json!({"items": []});
         assert_eq!(pick_appid(&total_empty, "x"), None);
+    }
+
+    #[test]
+    fn custom_image_roundtrip_and_priority() {
+        let dir = std::env::temp_dir().join(format!("gsc_custom_img_{}", std::process::id()));
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A tiny valid PNG as the "user-picked" source.
+        let src = dir.join("pick.png");
+        let rgba = image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 30, 30, 255]));
+        rgba.save(&src).unwrap();
+
+        assert!(!has_custom_image(&cache, "Some Game"));
+        set_custom_image(&cache, "Some Game", &src).unwrap();
+        assert!(has_custom_image(&cache, "Some Game"));
+        // Priority: the override wins even when nothing else exists.
+        let img = fetch_game_image("Some Game", None, "", &cache).expect("custom image");
+        assert_eq!(img.width(), 8);
+        assert_eq!(img.height(), 4);
+        // Name-key normalization: punctuation/case irrelevant.
+        assert!(has_custom_image(&cache, "some-game!"));
+        assert!(remove_custom_image(&cache, "Some Game"));
+        assert!(!has_custom_image(&cache, "Some Game"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_image_downscales_wide_sources() {
+        let dir = std::env::temp_dir().join(format!("gsc_custom_wide_{}", std::process::id()));
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("wide.png");
+        let rgba = image::RgbaImage::from_pixel(920, 430, image::Rgba([1, 2, 3, 255]));
+        rgba.save(&src).unwrap();
+        set_custom_image(&cache, "Wide", &src).unwrap();
+        let img = fetch_game_image("Wide", None, "", &cache).expect("custom image");
+        assert_eq!(img.width(), 460);
+        assert_eq!(img.height(), 215);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_image_rejects_non_images() {
+        let dir = std::env::temp_dir().join(format!("gsc_custom_bad_{}", std::process::id()));
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("notanimage.png");
+        std::fs::write(&src, b"definitely not an image").unwrap();
+        assert!(set_custom_image(&cache, "Bad", &src).is_err());
+        assert!(!has_custom_image(&cache, "Bad"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
