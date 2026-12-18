@@ -121,6 +121,47 @@ impl Rclone {
         }
         Err(extract_error(&output.stderr, output.status.code()))
     }
+
+    /// `rclone purge` the game's folder in the cloud backup path AND
+    /// in the `-archive` sibling — explicit user deletion, so even the
+    /// safety-net copies go. A missing folder is not an error: there
+    /// was simply nothing to delete. Blocking — call from a worker.
+    pub fn purge_remote_game(&self, cloud_path: &str, game_folder: &str) -> Result<(), String> {
+        let mut errs = vec![];
+        for base in [cloud_path.to_string(), format!("{cloud_path}-archive")] {
+            let target = format!("{}/{}", base.trim_end_matches('/'), game_folder);
+            let purge_args = vec![
+                "purge".to_string(),
+                self.remote_path(&target),
+            ];
+            let args = self.full_args(&purge_args);
+            let mut cmd = std::process::Command::new(&self.exe);
+            cmd.args(&args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            match cmd.output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let msg = extract_error(&output.stderr, output.status.code());
+                    // "directory not found" just means nothing uploaded yet.
+                    if !msg.to_lowercase().contains("not found") {
+                        errs.push(format!("{target}: {msg}"));
+                    }
+                }
+                Err(e) => errs.push(format!("cannot launch rclone: {e}")),
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
 }
 
 /// Rclone logs to stderr as JSON lines (`{"level":"error","msg":"…"}`)

@@ -44,8 +44,6 @@ en:
 
   # --- details panel ---
   details.pick_game: "Select a game from the list to inspect its save files."
-  details.delete_saves: "Delete Local Saves"
-  details.remove_game: "Remove Game"
   details.custom_path: "Set Custom Path"
   details.custom_path_label: "Custom path: {path}"
   details.verify_saves: "Verify Saves"
@@ -162,24 +160,21 @@ en:
 
   # --- delete confirmation modal ---
   delete.title: "Confirm Deletion"
-  delete.warn: "Are you sure you want to permanently delete the local save files for {name}?"
-  delete.count: "{count} file(s) ({size}) will be removed. This cannot be undone."
-  delete.backups_safe: "Backups already made are unaffected."
-  delete.none: "No local save files found for {name}."
-  delete.done: "Deleted {deleted} save file(s) for {name}. Rescanning..."
-  delete.done_errors: "Deleted {deleted} of {total} file(s) for {name}; {errors} failed: {errs}"
+  delete.warn: "Choose what to delete for {name}. This cannot be undone."
+  delete.opt_saves: "Game save files (this PC)"
+  delete.opt_saves_sized: "Game save files (this PC) — {count} file(s), {size}"
+  delete.opt_backups: "Local backups"
+  delete.opt_backups_sized: "Local backups ({size})"
+  delete.opt_cloud: "Cloud backups"
+  delete.removal_note: "All items selected — the game will also be removed from the list."
+  delete.hint_pick: "Select at least one item to enable deletion."
+  delete.done_summary: "Deletion completed for {name}."
+  delete.done_removed: "Deletion completed — {name} removed from the list."
+  delete.done_errors: "Deletion for {name} finished with errors: {errs}"
+  delete.cloud_err: "Cloud deletion failed for {name}: {err}"
 
   # --- remove custom game modal ---
-  removegame.title: "Remove Game?"
-  removegame.warn: "{name} will be removed from the game list."
-  removegame.saves_safe: "Local save files are not affected."
-  removegame.also_backups: "Also delete backups"
-  removegame.also_backups_sized: "Also delete backups ({size})"
-  removegame.backups_warn: "Backups will be permanently deleted. This cannot be undone."
-  removegame.done: "{name} removed from the list."
-  removegame.done_with_backups: "{name} removed from the list; backups deleted."
-  removegame.done_backup_errors: "{name} removed, but backup deletion failed: {errs}"
-  removegame.save_failed: "Could not save config — {name} may reappear after restart."
+
 
   # --- custom path modal ---
   custom.title: "Set Custom Path"
@@ -272,8 +267,6 @@ ar:
 
   # --- details panel ---
   details.pick_game: "اختر لعبة من القائمة لعرض ملفات حفظها."
-  details.delete_saves: "حذف ملفات الحفظ المحلية"
-  details.remove_game: "إزالة اللعبة"
   details.custom_path: "تعيين مسار مخصص"
   details.custom_path_label: "المسار المخصص: {path}"
   details.verify_saves: "تأكيد صحة الملفات"
@@ -390,24 +383,21 @@ ar:
 
   # --- delete confirmation modal ---
   delete.title: "تأكيد الحذف"
-  delete.warn: "هل أنت متأكد أنك تريد حذف ملفات الحفظ المحلية لـ {name} نهائيًا؟"
-  delete.count: "ستتم إزالة {count} ملفًا ({size}). لا يمكن التراجع عن هذا."
-  delete.backups_safe: "النسخ الاحتياطية الموجودة لن تتأثر."
-  delete.none: "لم يتم العثور على ملفات حفظ محلية لـ {name}."
-  delete.done: "تم حذف {deleted} ملفًا لـ {name}. جارٍ إعادة الفحص..."
-  delete.done_errors: "تم حذف {deleted} من {total} ملفًا لـ {name}؛ فشل {errors}: {errs}"
+  delete.warn: "اختر ما تريد حذفه لـ {name}. لا يمكن التراجع عن الحذف."
+  delete.opt_saves: "ملفات حفظ اللعبة (الجهاز)"
+  delete.opt_saves_sized: "ملفات حفظ اللعبة (الجهاز) — {count} ملف، {size}"
+  delete.opt_backups: "النسخ الاحتياطية المحلية"
+  delete.opt_backups_sized: "النسخ الاحتياطية المحلية ({size})"
+  delete.opt_cloud: "النسخ السحابية"
+  delete.removal_note: "اخترت كل العناصر — ستُزال اللعبة من القائمة أيضاً."
+  delete.hint_pick: "اختر عنصراً واحداً على الأقل لتفعيل زر الحذف."
+  delete.done_summary: "اكتمل الحذف لـ {name}."
+  delete.done_removed: "اكتمل الحذف — أُزيلت {name} من القائمة."
+  delete.done_errors: "اكتمل الحذف لـ {name} مع أخطاء: {errs}"
+  delete.cloud_err: "فشل الحذف السحابي لـ {name}: {err}"
 
   # --- remove custom game modal ---
-  removegame.title: "إزالة اللعبة؟"
-  removegame.warn: "ستُزال {name} من قائمة الألعاب."
-  removegame.saves_safe: "ملفات الحفظ المحلية لن تتأثر."
-  removegame.also_backups: "حذف النسخ الاحتياطية أيضاً"
-  removegame.also_backups_sized: "حذف النسخ الاحتياطية أيضاً ({size})"
-  removegame.backups_warn: "ستُحذف النسخ الاحتياطية نهائياً. لا يمكن التراجع عن هذا."
-  removegame.done: "أُزيلت {name} من القائمة."
-  removegame.done_with_backups: "أُزيلت {name} من القائمة وحُذفت نسخها الاحتياطية."
-  removegame.done_backup_errors: "أُزيلت {name} لكن حذف النسخ الاحتياطية فشل: {errs}"
-  removegame.save_failed: "تعذر حفظ الإعدادات — قد تعود {name} بعد إعادة التشغيل."
+
 
   # --- custom path modal ---
   custom.title: "تعيين مسار مخصص"

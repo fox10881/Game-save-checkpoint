@@ -474,13 +474,16 @@ struct CheckpointApp {
     /// Games that get a targeted rescan once the restore report is
     /// dismissed — refreshes local mtimes/status without a full scan.
     restore_rescan: Vec<String>,
-    /// Game awaiting local-save deletion while the modal is open.
+    /// Game awaiting deletion choices while the modal is open.
     pending_delete: Option<String>,
-    /// Game awaiting list-removal confirmation: (name, backup bytes
-    /// measured at click time so the checkbox can quote the size).
-    pending_remove: Option<(String, u64)>,
-    /// Checkbox inside the removal modal: wipe the game's backups too.
-    remove_with_backups: bool,
+    /// Backup bytes measured when the delete modal opened — the
+    /// checkbox quotes the size without re-walking the tree per frame.
+    delete_backup_bytes: u64,
+    /// The delete modal's three independent choices: the game's own
+    /// save files, the app's local backups, and the cloud copies.
+    del_saves: bool,
+    del_backups: bool,
+    del_cloud: bool,
     /// Config-only games detected in the pending backup while the
     /// warning modal is open — the backup only starts on Continue.
     pending_config_backup: Option<Vec<String>>,
@@ -625,8 +628,10 @@ impl CheckpointApp {
             show_restore_report: false,
             restore_rescan: vec![],
             pending_delete: None,
-            pending_remove: None,
-            remove_with_backups: false,
+            delete_backup_bytes: 0,
+            del_saves: false,
+            del_backups: false,
+            del_cloud: false,
             pending_config_backup: None,
             editing_custom_path: None,
             draft_custom_path: String::new(),
@@ -2370,20 +2375,31 @@ impl CheckpointApp {
         });
     }
 
-    // ---------- local-save deletion ----------
-    /// "Confirm Deletion" modal — permanently removes the selected
-    /// game's local save files, then rescan updates its status.
+    // ---------- unified deletion ----------
+    /// "Delete" modal — three independent checkboxes (the game's own
+    /// save files, the app's local backups, the cloud copies). The
+    /// delete button stays locked until at least one is picked; when
+    /// ALL three are picked for a custom-only game, the game also
+    /// leaves the list — everything about it is gone anyway.
     fn delete_confirm_window(&mut self, ctx: &egui::Context) {
         let Some(name) = self.pending_delete.clone() else {
             return;
         };
-        let (file_count, total_size) = self
+        let (file_count, saves_size) = self
             .games
             .iter()
             .find(|g| g.name == name)
             .and_then(|g| g.scan.as_ref())
             .map(|s| (s.found_files.len(), s.total_size()))
             .unwrap_or((0, 0));
+        let custom_only = self
+            .games
+            .iter()
+            .find(|g| g.name == name)
+            .is_some_and(|g| g.custom_only);
+        let backup_bytes = self.delete_backup_bytes;
+        let cloud_configured = self.config.cloud_remote_id().is_some()
+            && !self.config.cloud.path.trim().is_empty();
 
         let mut confirm = false;
         let mut cancel = false;
@@ -2394,27 +2410,70 @@ impl CheckpointApp {
             ui.label(RichText::new(tr("delete.title")).size(17.0).strong());
             ui.add_space(4.0);
             rtl_label(ui, RichText::new(trf("delete.warn", &[("name", &name)])));
-            rtl_label(
-                ui,
-                RichText::new(trf(
-                    "delete.count",
-                    &[("count", &file_count), ("size", &human_bytes(total_size))],
-                ))
-                .color(C_RED)
-                .strong(),
-            );
-            rtl_label(
-                ui,
-                RichText::new(tr("delete.backups_safe"))
-                    .size(11.0)
-                    .color(colors().text_weak),
-            );
+
+            ui.add_space(4.0);
+            // 1. The game's own save files on this PC.
+            let saves_label = if file_count > 0 {
+                trf(
+                    "delete.opt_saves_sized",
+                    &[("count", &file_count), ("size", &human_bytes(saves_size))],
+                )
+            } else {
+                tr("delete.opt_saves").to_string()
+            };
+            let mut v = self.del_saves;
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut v, &saves_label).changed() {
+                    self.del_saves = v;
+                }
+            });
+            // 2. The app's local backups.
+            let backups_label = if backup_bytes > 0 {
+                trf("delete.opt_backups_sized", &[("size", &human_bytes(backup_bytes))])
+            } else {
+                tr("delete.opt_backups").to_string()
+            };
+            let mut v = self.del_backups;
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut v, &backups_label).changed() {
+                    self.del_backups = v;
+                }
+            });
+            // 3. The cloud copies — only meaningful when sync is configured.
+            let mut v = self.del_cloud;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(cloud_configured, egui::Checkbox::new(&mut v, tr("delete.opt_cloud")))
+                    .changed()
+                {
+                    self.del_cloud = v;
+                }
+            });
+
+            let all_picked = self.del_saves
+                && self.del_backups
+                && (self.del_cloud || !cloud_configured);
+            let any_picked = self.del_saves || self.del_backups || self.del_cloud;
+            if custom_only && all_picked {
+                rtl_label(
+                    ui,
+                    RichText::new(tr("delete.removal_note")).size(11.0).color(C_RED),
+                );
+            } else if !any_picked {
+                rtl_label(
+                    ui,
+                    RichText::new(tr("delete.hint_pick"))
+                        .size(11.0)
+                        .color(colors().text_weak),
+                );
+            }
 
             ui.add_space(8.0);
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(
+                    .add_enabled(
+                        any_picked,
                         egui::Button::new(RichText::new(tr("common.delete")).strong())
                             .fill(C_RED)
                             .min_size(Vec2::new(90.0, 26.0)),
@@ -2431,9 +2490,16 @@ impl CheckpointApp {
 
         if confirm {
             self.pending_delete = None;
-            self.delete_local_saves(ctx, &name);
+            let (saves, backups, cloud) = (self.del_saves, self.del_backups, self.del_cloud);
+            self.del_saves = false;
+            self.del_backups = false;
+            self.del_cloud = false;
+            self.execute_delete(ctx, &name, saves, backups, cloud);
         } else if cancel {
             self.pending_delete = None;
+            self.del_saves = false;
+            self.del_backups = false;
+            self.del_cloud = false;
         }
     }
 
@@ -2507,7 +2573,7 @@ impl CheckpointApp {
     /// Empty leftover directories are removed too — `remove_dir` only
     /// removes empty dirs, so unrelated content (Documents, AppData)
     /// can never be touched.
-    fn delete_local_saves(&mut self, ctx: &egui::Context, name: &str) {
+    fn delete_local_saves(&mut self, name: &str) -> (usize, Vec<String>) {
         let files: Vec<String> = self
             .games
             .iter()
@@ -2515,10 +2581,6 @@ impl CheckpointApp {
             .and_then(|g| g.scan.as_ref())
             .map(|s| s.found_files.keys().cloned().collect())
             .unwrap_or_default();
-        if files.is_empty() {
-            self.status_line = trf("delete.none", &[("name", &name)]);
-            return;
-        }
 
         let mut deleted = 0usize;
         let mut errors: Vec<String> = vec![];
@@ -2549,113 +2611,31 @@ impl CheckpointApp {
                 dir = d.parent();
             }
         }
-
-        self.status_line = if errors.is_empty() {
-            trf("delete.done", &[("deleted", &deleted), ("name", &name)])
-        } else {
-            trf(
-                "delete.done_errors",
-                &[
-                    ("deleted", &deleted),
-                    ("total", &files.len()),
-                    ("name", &name),
-                    ("errors", &errors.len()),
-                    ("errs", &errors.join("; ")),
-                ],
-            )
-        };
-        self.start_scan(ctx);
+        (deleted, errors)
     }
 
-    // ---------- remove custom game ----------
-    /// "Remove Game" confirmation — the inverse of Add Game: strips
-    /// the `customGames` entry so the game leaves the list. The backup
-    /// deletion is opt-in via checkbox, since backups are exactly what
-    /// the user may still want after uninstalling or correcting a bad
-    /// entry.
-    fn remove_confirm_window(&mut self, ctx: &egui::Context) {
-        let Some((name, backup_bytes)) = self.pending_remove.clone() else {
-            return;
-        };
+    /// Execute the delete modal's confirmed choices. Each choice is
+    /// independent; the cloud purge runs on a worker thread since it
+    /// is network-bound. A custom-only game whose THREE boxes were all
+    /// picked leaves the list entirely — nothing of it remains anyway.
+    fn execute_delete(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        saves: bool,
+        backups: bool,
+        cloud: bool,
+    ) {
+        let mut errs: Vec<String> = vec![];
+        let mut need_rescan = false;
 
-        let mut confirm = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("remove_confirm_modal")).show(ctx, |ui| {
-            ui.set_min_width(460.0);
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-
-            ui.label(RichText::new(tr("removegame.title")).size(17.0).strong());
-            ui.add_space(4.0);
-            rtl_label(ui, RichText::new(trf("removegame.warn", &[("name", &name)])));
-            rtl_label(
-                ui,
-                RichText::new(tr("removegame.saves_safe"))
-                    .size(11.0)
-                    .color(colors().text_weak),
-            );
-
-            ui.add_space(4.0);
-            let mut with_backups = self.remove_with_backups;
-            let checkbox_label = if backup_bytes > 0 {
-                trf(
-                    "removegame.also_backups_sized",
-                    &[("size", &human_bytes(backup_bytes))],
-                )
-            } else {
-                tr("removegame.also_backups").to_string()
-            };
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut with_backups, &checkbox_label).changed() {
-                    self.remove_with_backups = with_backups;
-                }
-            });
-            if self.remove_with_backups {
-                rtl_label(
-                    ui,
-                    RichText::new(tr("removegame.backups_warn"))
-                        .size(11.0)
-                        .color(C_RED),
-                );
-            }
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(tr("common.delete")).strong())
-                            .fill(C_RED)
-                            .min_size(Vec2::new(90.0, 26.0)),
-                    )
-                    .clicked()
-                {
-                    confirm = true;
-                }
-                if ui.button(tr("common.cancel")).clicked() {
-                    cancel = true;
-                }
-            });
-        });
-
-        if confirm {
-            let with_backups = self.remove_with_backups;
-            self.pending_remove = None;
-            self.remove_with_backups = false;
-            self.remove_game(&name, with_backups);
-        } else if cancel {
-            self.pending_remove = None;
-            self.remove_with_backups = false;
+        if saves {
+            let (_deleted, errors) = self.delete_local_saves(name);
+            errs.extend(errors);
+            need_rescan = true;
         }
-    }
 
-    /// Strip the custom entry and drop the row in place — no rescan:
-    /// without the config entry the game cannot produce scan output
-    /// anyway. When `with_backups`, wipe the game's folder in both the
-    /// primary backup dir and the restore mirror (when separate).
-    fn remove_game(&mut self, name: &str, with_backups: bool) {
-        let mut backups_removed = false;
-        let mut backup_errs: Vec<String> = vec![];
-        if with_backups {
+        if backups {
             let backup_dir = resolve_portable(&self.config.backup.path);
             let restore_dir = effective_restore_dir(&self.config);
             let mut bases = vec![backup_dir.clone()];
@@ -2665,34 +2645,79 @@ impl CheckpointApp {
             }
             for base in bases {
                 let folder = BackupLayout::new(base).game_folder(name);
-                if folder.is_dir() {
-                    match std::fs::remove_dir_all(&folder) {
-                        Ok(()) => backups_removed = true,
-                        Err(e) => backup_errs.push(format!("{e}")),
-                    }
+                if folder.is_dir() && let Err(e) = std::fs::remove_dir_all(&folder) {
+                    errs.push(format!("{e}"));
                 }
+            }
+            need_rescan = true;
+        }
+
+        let cloud_configured = self.config.cloud_remote_id().is_some()
+            && !self.config.cloud.path.trim().is_empty();
+        if cloud && cloud_configured {
+            match cloud::Rclone::from_config(&self.config) {
+                Ok(rclone) => {
+                    let cloud_path = self.config.cloud.path.clone();
+                    let folder = crate::backup::escape_folder_name(name);
+                    let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+                    self.rx = Some(rx);
+                    let ctx2 = ctx.clone();
+                    let name2 = name.to_string();
+                    std::thread::spawn(move || {
+                        log::info!("cloud purge started for {}", name2);
+                        match rclone.purge_remote_game(&cloud_path, &folder) {
+                            Ok(()) => log::info!("cloud purge done for {}", name2),
+                            Err(e) => {
+                                log::error!("cloud purge failed for {}: {}", name2, e);
+                                let _ = tx.send(Msg::Status(trf(
+                                    "delete.cloud_err",
+                                    &[("name", &name2), ("err", &e)],
+                                )));
+                                ctx2.request_repaint();
+                            }
+                        }
+                    });
+                }
+                Err(_) => errs.push(tr("cloud.no_remote").to_string()),
             }
         }
 
-        self.config.remove_custom_game(name);
-        let saved = self.config.save().is_ok();
-
-        self.games.retain(|g| g.name != name);
-        if self.selected.as_deref() == Some(name) {
-            self.selected = None;
+        // List removal: every deletion box ticked (cloud counts as
+        // satisfied when sync was never configured) on a custom-only
+        // game. Manifest games stay — they would reappear at scan time.
+        let custom_only = self
+            .games
+            .iter()
+            .find(|g| g.name == name)
+            .is_some_and(|g| g.custom_only);
+        let all_picked = saves && backups && (cloud || !cloud_configured);
+        let mut removed = false;
+        if custom_only && all_picked {
+            self.config.remove_custom_game(name);
+            if let Err(e) = self.config.save() {
+                errs.push(format!("config save: {e}"));
+            }
+            self.games.retain(|g| g.name != name);
+            if self.selected.as_deref() == Some(name) {
+                self.selected = None;
+            }
+            removed = true;
         }
-        self.status_line = if !saved {
-            trf("removegame.save_failed", &[("name", &name)])
-        } else if !backup_errs.is_empty() {
+
+        self.status_line = if !errs.is_empty() {
             trf(
-                "removegame.done_backup_errors",
-                &[("name", &name), ("errs", &backup_errs.join("; "))],
+                "delete.done_errors",
+                &[("name", &name), ("errs", &errs.join("; "))],
             )
-        } else if with_backups && backups_removed {
-            trf("removegame.done_with_backups", &[("name", &name)])
+        } else if removed {
+            trf("delete.done_removed", &[("name", &name)])
         } else {
-            trf("removegame.done", &[("name", &name)])
+            trf("delete.done_summary", &[("name", &name)])
         };
+
+        if need_rescan && !removed {
+            self.start_scan(ctx);
+        }
     }
 
     // ---------- custom save path ----------
@@ -3297,7 +3322,6 @@ impl CheckpointApp {
         let mut delete_clicked = false;
         let mut custom_clicked = false;
         let mut verify_clicked = false;
-        let mut remove_clicked = false;
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -3335,16 +3359,13 @@ impl CheckpointApp {
                     );
                 });
 
-                // Per-game actions.
-                let has_local = row
-                    .scan
-                    .as_ref()
-                    .is_some_and(|s| !s.found_files.is_empty());
+                // Per-game actions — Delete opens the three-choice
+                // modal (saves / backups / cloud), each independent.
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            has_local && !self.busy(),
-                            egui::Button::new(tr("details.delete_saves")),
+                            !self.busy(),
+                            egui::Button::new(RichText::new(tr("common.delete")).color(C_RED)),
                         )
                         .clicked()
                     {
@@ -3352,16 +3373,6 @@ impl CheckpointApp {
                     }
                     if ui.button(tr("details.custom_path")).clicked() {
                         custom_clicked = true;
-                    }
-                    // Inverse of Add Game — only meaningful for games
-                    // that exist solely via customGames; manifest games
-                    // would reappear at the next scan anyway.
-                    if row.custom_only
-                        && ui
-                            .button(RichText::new(tr("details.remove_game")).color(C_RED))
-                            .clicked()
-                    {
-                        remove_clicked = true;
                     }
                     // Manual override for the orange "config only"
                     // heuristic — persists the game in config.verifiedSaves.
@@ -3599,10 +3610,7 @@ impl CheckpointApp {
                     });
             });
 
-        if delete_clicked {
-            self.pending_delete = self.selected.clone();
-        }
-        if remove_clicked && let Some(name) = self.selected.clone() {
+        if delete_clicked && let Some(name) = self.selected.clone() {
             let backup_dir = resolve_portable(&self.config.backup.path);
             let restore_dir = effective_restore_dir(&self.config);
             let mut bytes = dir_size(&BackupLayout::new(backup_dir.clone()).game_folder(&name));
@@ -3610,8 +3618,11 @@ impl CheckpointApp {
             {
                 bytes += dir_size(&BackupLayout::new(restore_dir).game_folder(&name));
             }
-            self.remove_with_backups = false;
-            self.pending_remove = Some((name, bytes));
+            self.delete_backup_bytes = bytes;
+            self.del_saves = false;
+            self.del_backups = false;
+            self.del_cloud = false;
+            self.pending_delete = Some(name);
         }
         if custom_clicked && let Some(name) = self.selected.clone() {
             self.draft_custom_path = self
@@ -5158,7 +5169,6 @@ impl eframe::App for CheckpointApp {
         self.restore_progress_window(ui.ctx());
         self.restore_report_window(ui.ctx());
         self.delete_confirm_window(ui.ctx());
-        self.remove_confirm_window(ui.ctx());
         self.config_backup_warn_window(ui.ctx());
         self.custom_path_window(ui.ctx());
         self.add_game_window(ui.ctx());
